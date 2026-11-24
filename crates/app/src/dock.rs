@@ -370,10 +370,10 @@ impl Docks {
         let side_w = self.get(p).size.min(lay.w / 3.0);
         let bottom_h = (lay.body_h / 3.0).min(200.0);
         let half = |q: Panel, first: bool| {
-            let Some(&(_, side, r)) = lay.panels.iter().find(|x| x.0 == q) else {
+            let Some(r) = lay.rect(q) else {
                 return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
             };
-            match (side == Side::Bottom, first) {
+            match (self.get(q).side == Side::Bottom, first) {
                 (true, true) => Rect { w: r.w / 2.0, ..r },
                 (true, false) => Rect { x: r.x + r.w / 2.0, w: r.w / 2.0, ..r },
                 (false, true) => Rect { h: r.h / 2.0, ..r },

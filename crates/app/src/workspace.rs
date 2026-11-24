@@ -32,7 +32,7 @@ use crate::keys::gui_command;
 use crate::machines::{ConnState, MachineSpec, StartChoice, after_reconnect, start_choice, state_target, status_line};
 use crate::palette::{PaletteAction, PaletteEntry, PaletteSession, palette_entries, session_name};
 use crate::file_panel::{FilePanel, PanelEvent};
-use crate::dock::{Docks, Panel, Side};
+use crate::dock::{Docks, Layout, Panel, Rect, Side};
 use crate::preview::{PreviewEvent, PreviewPanel};
 use crate::transfers::{Direction as XferDirection, NewTransfer, Queue, State as XferState, TransferId};
 use files::transfer::{CopyError, Flow, ItemKind, Progress as XferProgress, copy_file, copy_tree, plan_tree, unique_name};
@@ -231,6 +231,19 @@ struct Start {
     strict: bool,
 }
 
+/// What a press in the docks started.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DockDrag {
+    /// A dock's inner edge: (side, pointer at the start, size at the start).
+    Edge(Side, f32, f32),
+    /// The divider after the i-th open panel of a side: (side, i, where the dock starts and
+    /// how long it is, along the divider's axis).
+    Split(Side, usize, f32, f32),
+    /// A panel, by its title bar or its status bar button; a release without a move off the
+    /// button is a click.
+    Move { panel: Panel, from: (f32, f32), at: (f32, f32), moved: bool, from_bar: bool },
+}
+
 pub struct Workspace {
     machines: Vec<Machine>,
     /// The machine whose session is shown.
@@ -267,8 +280,8 @@ pub struct Workspace {
     transfers: Queue,
     /// Where the panels sit (status bar toggles, drag to resize).
     docks: Docks,
-    /// A dock edge being dragged: (panel, pointer at the start, size at the start).
-    dock_drag: Option<(Panel, f32, f32)>,
+    /// A dock edge, a divider or a panel being dragged.
+    dock_drag: Option<DockDrag>,
     /// The status bar menu for moving a panel.
     dock_menu: Option<Panel>,
     /// Preview tabs last seen (the preview opens when one is added, closes with the last).
@@ -1297,6 +1310,12 @@ impl Workspace {
     /// Ctrl-b and the key after it, and the GUI shortcuts, before key bindings and the
     /// terminal see them.
     fn on_keystroke(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Escape puts a dragged panel back.
+        if self.dock_drag.is_some() && ev.keystroke.key == "escape" {
+            self.finish_dock_drag(false, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // A dialog takes every key: typing a name must not start commands.
         let search_focused = match &self.modal {
             Modal::Search { input, .. } => Some(input.read(cx).focus_handle(cx).is_focused(window)),
@@ -2797,13 +2816,20 @@ impl Workspace {
 
     fn toggle_panel(&mut self, p: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.docks.toggle(p);
-        if p == Panel::Files && self.docks.is_open(Panel::Files) {
+        if self.docks.is_open(p) {
+            self.panel_opened(p, window, cx);
+        }
+        self.save_state(window, cx);
+        cx.notify();
+    }
+
+    /// A panel that was hidden shows: the file panel catches up with the focused terminal.
+    fn panel_opened(&mut self, p: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        if p == Panel::Files {
             self.last_follow = None;
             self.refresh_file_machines(cx);
             self.follow(window, cx);
         }
-        self.save_state(window, cx);
-        cx.notify();
     }
 
     /// The preview shows when a file is opened in it and hides with its last tab.
@@ -2838,55 +2864,128 @@ impl Workspace {
         }
     }
 
-    /// The open panels of one side, each with a drag handle on its inner edge.
-    fn render_dock(&self, side: Side, widths: &[f32], cx: &mut Context<Self>) -> Option<Div> {
-        let shown = self.docks.shown(side);
+    /// A panel's thin title bar: its name, a button that hides it, and the grip to drag it by.
+    fn panel_title(&self, p: Panel, cx: &mut Context<Self>) -> Stateful<Div> {
+        let ui = crate::theme::ui();
+        div()
+            .id(SharedString::from(format!("dock-title-{p:?}")))
+            .flex_none()
+            .h(px(crate::dock::TITLE_H))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(ui.border))
+            .text_xs()
+            .text_color(rgb(ui.muted))
+            .cursor_grab()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    let at = (f32::from(e.position.x), f32::from(e.position.y));
+                    this.dock_drag = Some(DockDrag::Move { panel: p, from: at, at, moved: false, from_bar: false });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(gpui_component::Icon::new(Self::panel_icon(p)).size_3())
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(Self::panel_name(p)))
+            .child(
+                div()
+                    // The button is no grip.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(SharedString::from(format!("dock-hide-{p:?}")))
+                            .ghost()
+                            .size(ButtonSize::Xs)
+                            .icon(IconName::Minus)
+                            .tooltip(t("Hide", "收起"))
+                            .on_click(cx.listener(move |this, _, window, cx| this.toggle_panel(p, window, cx))),
+                    ),
+            )
+    }
+
+    /// The open panels of one side: stacked (left, right) or side by side (bottom), each under
+    /// its title bar, with dividers between them and a handle on the dock's inner edge.
+    fn render_dock(&self, side: Side, lay: &Layout, cx: &mut Context<Self>) -> Option<Div> {
+        let shown: Vec<(Panel, Rect)> = lay.panels.iter().filter(|x| x.1 == side).map(|x| (x.0, x.2)).collect();
         if shown.is_empty() {
             return None;
         }
         let ui = crate::theme::ui();
-        let mut dock = div().flex_none().flex().bg(rgb(ui.panel));
+        let vertical = side != Side::Bottom;
+        let mut dock = div().relative().flex_none().flex().bg(rgb(ui.panel));
         dock = match side {
-            Side::Bottom => dock.w_full().h(px(shown[0].size)).border_t_1().border_color(rgb(ui.border)),
-            _ => dock.h_full(),
+            Side::Left => dock.flex_col().h_full().w(px(lay.left)).border_r_1().border_color(rgb(ui.border)),
+            Side::Right => dock.flex_col().h_full().w(px(lay.right)).border_l_1().border_color(rgb(ui.border)),
+            Side::Bottom => dock.w_full().h(px(lay.bottom)).border_t_1().border_color(rgb(ui.border)),
         };
-        for (i, s) in shown.iter().enumerate() {
-            let p = s.panel;
-            let mut cell = div().relative().h_full().min_w_0().overflow_hidden();
-            let width = widths.get(i).copied().unwrap_or(s.size);
-            cell = match side {
-                Side::Left => cell.flex_none().w(px(width)).border_r_1().border_color(rgb(ui.border)),
-                Side::Right => cell.flex_none().w(px(width)).border_l_1().border_color(rgb(ui.border)),
-                Side::Bottom => cell.flex_1().when(i > 0, |d| d.border_l_1().border_color(rgb(ui.border))),
+        // Along the dock: where it starts and how long it is, for the dividers.
+        let (origin, length) = if vertical { (0.0, lay.body_h) } else { (lay.left, (lay.w - lay.left - lay.right).max(1.0)) };
+        let last = shown.len() - 1;
+        for (i, (p, r)) in shown.iter().copied().enumerate() {
+            let mut cell = div().relative().flex().flex_col().min_w_0().min_h_0().overflow_hidden();
+            cell = match (vertical, i == last) {
+                (_, true) => cell.flex_1(),
+                (true, false) => cell.flex_none().h(px(r.h)),
+                (false, false) => cell.flex_none().w(px(r.w)),
             };
-            let size = if side == Side::Bottom { s.size } else { width };
-            let handle = div()
-                .id(SharedString::from(format!("dock-handle-{p:?}")))
-                .absolute()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        let at = if side == Side::Bottom { f32::from(e.position.y) } else { f32::from(e.position.x) };
-                        this.dock_drag = Some((p, at, size));
-                        cx.stop_propagation();
-                    }),
-                );
-            let handle = match side {
-                Side::Left => handle.top_0().bottom_0().right(px(-3.)).w(px(6.)).cursor_col_resize(),
-                Side::Right => handle.top_0().bottom_0().left(px(-3.)).w(px(6.)).cursor_col_resize(),
-                Side::Bottom => handle.left_0().right_0().top(px(-3.)).h(px(6.)).cursor_row_resize(),
+            cell = match vertical {
+                true => cell.w_full(),
+                false => cell.h_full(),
             };
-            cell = cell.child(self.panel_view(p, cx));
-            if side != Side::Bottom || i == 0 {
-                cell = cell.child(handle);
+            if i > 0 {
+                cell = if vertical { cell.border_t_1() } else { cell.border_l_1() }.border_color(rgb(ui.border));
+                let divider = div()
+                    .id(SharedString::from(format!("dock-split-{side:?}-{i}")))
+                    .absolute()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dock_drag = Some(DockDrag::Split(side, i - 1, origin, length));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
+                cell = cell.child(if vertical {
+                    divider.left_0().right_0().top(px(-3.)).h(px(6.)).cursor_row_resize()
+                } else {
+                    divider.top_0().bottom_0().left(px(-3.)).w(px(6.)).cursor_col_resize()
+                });
             }
+            cell = cell.child(self.panel_title(p, cx)).child(div().flex_1().min_h_0().w_full().overflow_hidden().child(self.panel_view(p, cx)));
             dock = dock.child(cell);
         }
-        Some(dock)
+        let size = match side {
+            Side::Left => lay.left,
+            Side::Right => lay.right,
+            Side::Bottom => lay.bottom,
+        };
+        let handle = div()
+            .id(SharedString::from(format!("dock-handle-{side:?}")))
+            .absolute()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    let at = if side == Side::Bottom { f32::from(e.position.y) } else { f32::from(e.position.x) };
+                    this.dock_drag = Some(DockDrag::Edge(side, at, size));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        let handle = match side {
+            Side::Left => handle.top_0().bottom_0().right(px(-3.)).w(px(6.)).cursor_col_resize(),
+            Side::Right => handle.top_0().bottom_0().left(px(-3.)).w(px(6.)).cursor_col_resize(),
+            Side::Bottom => handle.left_0().right_0().top(px(-3.)).h(px(6.)).cursor_row_resize(),
+        };
+        Some(dock.child(handle))
     }
 
     /// The bottom bar: panel toggles at the edges their panels sit on, the status in the middle.
+    /// A toggle is clicked to show or hide its panel, dragged to move it, right-clicked for a menu.
     fn render_status_bar(&self, status: Option<String>, cx: &mut Context<Self>) -> Div {
         let ui = crate::theme::ui();
         let toggle = |p: Panel, this: &Self, cx: &mut Context<Self>| {
@@ -2901,19 +3000,29 @@ impl Workspace {
                         cx.notify();
                     }),
                 )
+                // The click itself is read by the drag layer (a release without a move).
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        let at = (f32::from(e.position.x), f32::from(e.position.y));
+                        this.dock_menu = None;
+                        this.dock_drag = Some(DockDrag::Move { panel: p, from: at, at, moved: false, from_bar: true });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .child(
                     Button::new(SharedString::from(format!("dock-btn-{p:?}")))
                         .ghost()
                         .size(ButtonSize::Xs)
                         .icon(Self::panel_icon(p))
                         .selected(open)
-                        .tooltip(format!("{} — {}", Self::panel_name(p), t("right-click to move", "右键可移动位置")))
-                        .on_click(cx.listener(move |this, _, window, cx| this.toggle_panel(p, window, cx))),
+                        .tooltip(format!("{} — {}", Self::panel_name(p), t("drag to move, right-click for more", "拖动可移动位置,右键更多"))),
                 )
         };
         let mut bar = div()
             .flex_none()
-            .h(px(28.))
+            .h(px(crate::dock::STATUS_H))
             .px_1()
             .flex()
             .items_center()
@@ -2952,48 +3061,118 @@ impl Workspace {
         bar
     }
 
-    /// While a dock edge is dragged: a layer over the whole window that takes the pointer, so
-    /// nothing under it (the handle, a pane) swallows the move or the release.
-    fn dock_drag_overlay(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (p, ..) = self.dock_drag?;
-        let side = self.docks.get(p).side;
-        let finish = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            if this.dock_drag.take().is_some() {
-                this.save_state(window, cx);
-                cx.notify();
+    /// Ends a drag: a moved panel lands where it was let go (or stays, off any target); a
+    /// status bar button let go where it was pressed was a click.
+    fn finish_dock_drag(&mut self, drop: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.dock_drag.take() else { return };
+        if let (true, DockDrag::Move { panel, at, moved, from_bar, .. }) = (drop, drag) {
+            if moved {
+                let size = window.viewport_size();
+                let lay = self.docks.layout(f32::from(size.width), f32::from(size.height));
+                if let Some(d) = self.docks.drop_at(&lay, panel, at.0, at.1) {
+                    let was_open = self.docks.is_open(panel);
+                    self.docks.place(panel, d);
+                    if !was_open {
+                        self.panel_opened(panel, window, cx);
+                    }
+                }
+            } else if from_bar {
+                self.toggle_panel(panel, window, cx);
             }
-        };
-        let layer = div()
+        }
+        self.save_state(window, cx);
+        cx.notify();
+    }
+
+    /// While a dock edge, a divider or a panel is dragged: a layer over the whole window that
+    /// takes the pointer, so nothing under it swallows the move or the release. A moved panel
+    /// shows where it would land.
+    fn dock_drag_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let drag = self.dock_drag?;
+        let ui = crate::theme::ui();
+        let mut layer = div()
+            .id("dock-drag-layer")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
-                let Some((p, start, size)) = this.dock_drag else { return };
+                let Some(drag) = this.dock_drag else { return };
                 // The button came up somewhere we didn't hear it (outside the window).
                 if e.pressed_button != Some(MouseButton::Left) {
-                    finish(this, window, cx);
+                    this.finish_dock_drag(false, window, cx);
                     return;
                 }
-                let side = this.docks.get(p).side;
                 let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
-                let next = match side {
-                    Side::Left => size + (x - start),
-                    Side::Right => size - (x - start),
-                    Side::Bottom => size - (y - start),
-                };
-                if side == Side::Bottom {
-                    for q in this.docks.on(Side::Bottom) {
-                        this.docks.resize(q, next);
+                match drag {
+                    DockDrag::Edge(side, start, size) => {
+                        let next = match side {
+                            Side::Left => size + (x - start),
+                            Side::Right => size - (x - start),
+                            Side::Bottom => size - (y - start),
+                        };
+                        this.docks.resize_side(side, next);
                     }
-                } else {
-                    this.docks.resize(p, next);
+                    DockDrag::Split(side, i, origin, length) => {
+                        let along = if side == Side::Bottom { x } else { y };
+                        this.docks.set_split(side, i, (along - origin) / length);
+                    }
+                    DockDrag::Move { panel, from, moved, from_bar, .. } => {
+                        let moved = moved || (x - from.0).abs() + (y - from.1).abs() > 4.0;
+                        this.dock_drag = Some(DockDrag::Move { panel, from, at: (x, y), moved, from_bar });
+                    }
                 }
                 cx.notify();
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, window, cx| finish(this, window, cx)));
-        Some(if side == Side::Bottom { layer.cursor_row_resize() } else { layer.cursor_col_resize() })
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, window, cx| this.finish_dock_drag(true, window, cx)));
+        layer = match drag {
+            DockDrag::Edge(Side::Bottom, ..) | DockDrag::Split(Side::Left | Side::Right, ..) => layer.cursor_row_resize(),
+            DockDrag::Edge(..) | DockDrag::Split(..) => layer.cursor_col_resize(),
+            DockDrag::Move { moved: false, .. } => layer,
+            DockDrag::Move { panel, at, .. } => {
+                let size = window.viewport_size();
+                let lay = self.docks.layout(f32::from(size.width), f32::from(size.height));
+                let target = self.docks.drop_at(&lay, panel, at.0, at.1);
+                let tint = |c: u32, a: u32| rgba((c << 8) | a);
+                layer = layer.cursor_grabbing();
+                if let Some(d) = target {
+                    let r = self.docks.hint(&lay, panel, d);
+                    layer = layer.child(
+                        div()
+                            .absolute()
+                            .left(px(r.x))
+                            .top(px(r.y))
+                            .w(px(r.w))
+                            .h(px(r.h))
+                            .bg(tint(ui.accent, 0x33))
+                            .border_2()
+                            .border_color(tint(ui.accent, 0xcc))
+                            .rounded_md(),
+                    );
+                }
+                layer.child(
+                    div()
+                        .absolute()
+                        .left(px(at.0 + 12.))
+                        .top(px(at.1 + 12.))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(ui.elevated))
+                        .border_1()
+                        .border_color(rgb(ui.border))
+                        .text_xs()
+                        .text_color(rgb(if target.is_some() { ui.text } else { ui.muted }))
+                        .child(format!(
+                            "{} {}",
+                            Self::panel_name(panel),
+                            if target.is_some() { "" } else { t("(let go to cancel)", "(松开即取消)") }
+                        )),
+                )
+            }
+        };
+        Some(layer)
     }
 
     /// The menu a right-click on a status bar toggle opens.
@@ -3038,7 +3217,13 @@ impl Workspace {
         menu = if current == Side::Left { menu.left(px(4.)) } else { menu.right(px(4.)) };
         for (side, label) in [(Side::Left, t("Dock left", "停靠到左侧")), (Side::Right, t("Dock right", "停靠到右侧")), (Side::Bottom, t("Dock bottom", "停靠到底部"))] {
             let on = current == side;
-            menu = menu.child(item(&format!("dock-to-{side:?}"), format!("{}{label}", if on { "✓ " } else { "   " }), on, cx, Box::new(move |this, _, _| this.docks.move_to(p, side))));
+            menu = menu.child(item(&format!("dock-to-{side:?}"), format!("{}{label}", if on { "✓ " } else { "   " }), on, cx, Box::new(move |this, window, cx| {
+                    let was_open = this.docks.is_open(p);
+                    this.docks.move_to(p, side);
+                    if !was_open {
+                        this.panel_opened(p, window, cx);
+                    }
+                })));
         }
         let open = self.docks.is_open(p);
         menu = menu.child(item(
@@ -3055,11 +3240,8 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_preview_dock(cx);
-        // The side docks share what the terminals don't need.
-        let (left, right) = (self.docks.shown(Side::Left), self.docks.shown(Side::Right));
-        let all: Vec<f32> = left.iter().chain(&right).map(|p| p.size).collect();
-        let fitted = crate::dock::fit_widths(&all, f32::from(window.viewport_size().width));
-        let (lw, rw) = fitted.split_at(left.len());
+        let size = window.viewport_size();
+        let lay = self.docks.layout(f32::from(size.width), f32::from(size.height));
         let prefix = self.prefix.then(|| t("Ctrl-b … (press a key: c new tab, % split, z zoom, : palette)", "Ctrl-b …(再按一个键:c 新 tab、% 分屏、z 放大、: 命令面板)"));
         let conn = self.shown_machine().and_then(|m| m.conn.text().map(|s| format!("{}: {s}", m.spec.name)));
         let status = status_line(prefix, self.banner.as_deref(), conn.as_deref(), &self.notices);
@@ -3081,8 +3263,8 @@ impl Render for Workspace {
                     .child(self.render_toolbar(cx)),
             )
             .child(self.render_panes(cx))
-            .children(self.render_dock(Side::Bottom, &[], cx));
-        let body = div().flex_1().min_h_0().w_full().flex().children(self.render_dock(Side::Left, lw, cx)).child(center).children(self.render_dock(Side::Right, rw, cx));
+            .children(self.render_dock(Side::Bottom, &lay, cx));
+        let body = div().flex_1().min_h_0().w_full().flex().children(self.render_dock(Side::Left, &lay, cx)).child(center).children(self.render_dock(Side::Right, &lay, cx));
         div()
             .size_full()
             .relative()
@@ -3102,7 +3284,7 @@ impl Render for Workspace {
             .child(body)
             .child(self.render_status_bar(status, cx))
             .children(self.render_dock_menu(cx))
-            .children(self.dock_drag_overlay(cx))
+            .children(self.dock_drag_overlay(window, cx))
             .children(self.drag_overlay(cx))
             .children(self.render_modal(cx))
     }
