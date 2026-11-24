@@ -421,6 +421,46 @@ impl Docks {
     }
 }
 
+
+/// Where the app's content sits in the window: inside any border and shadow the window draws
+/// itself (client-side decorations). Pointer positions come in window pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Frame {
+    /// From the window's size and the content's insets [left, top, right, bottom].
+    pub fn from_insets(viewport: (f32, f32), insets: [f32; 4]) -> Frame {
+        let [l, t, r, b] = insets;
+        Frame { x: l, y: t, w: (viewport.0 - l - r).max(0.0), h: (viewport.1 - t - b).max(0.0) }
+    }
+
+    /// A window position, in the content's own pixels.
+    pub fn local(&self, x: f32, y: f32) -> (f32, f32) {
+        (x - self.x, y - self.y)
+    }
+}
+
+impl Docks {
+    /// The grips between the open panels of `side`: (index of the panel before it, where it is).
+    pub fn dividers(&self, lay: &Layout, side: Side) -> Vec<(usize, Rect)> {
+        let rects: Vec<Rect> = lay.panels.iter().filter(|x| x.1 == side).map(|x| x.2).collect();
+        rects
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| {
+                let r = pair[1];
+                let grip = if side == Side::Bottom { Rect { x: r.x - 3.0, y: r.y, w: 6.0, h: r.h } } else { Rect { x: r.x, y: r.y - 3.0, w: r.w, h: 6.0 } };
+                (i, grip)
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,5 +686,29 @@ mod tests {
             {"panel": "files", "side": "left", "open": true, "size": 300, "weight": -4}]}"#;
         let d = serde_json::from_str::<Docks>(old).unwrap().normalized();
         assert_eq!(d.shares(Side::Left), vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn dividers_sit_between_open_panels() {
+        let mut d = stacked_left();
+        d.set_open(Panel::Transfers, true);
+        d.move_to(Panel::Preview, Side::Bottom);
+        let lay = d.layout(1600.0, 1028.0);
+        assert_eq!(d.dividers(&lay, Side::Left), vec![(0, Rect { x: 0.0, y: 497.0, w: 220.0, h: 6.0 })]);
+        let b = d.dividers(&lay, Side::Bottom);
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].0, b[0].1.x, b[0].1.w, b[0].1.h), (0, 220.0 + 690.0 - 3.0, 6.0, 180.0));
+        assert!(d.dividers(&lay, Side::Right).is_empty());
+    }
+
+    #[test]
+    fn pointer_positions_are_read_inside_the_window_border() {
+        // A client-drawn border and shadow of 21 px around the app.
+        let f = Frame::from_insets((1442.0, 922.0), [21.0, 21.0, 21.0, 21.0]);
+        assert_eq!((f.w, f.h), (1400.0, 880.0));
+        assert_eq!(f.local(121.0, 581.0), (100.0, 560.0));
+        // No border: the window itself.
+        let f = Frame::from_insets((1400.0, 880.0), [0.0; 4]);
+        assert_eq!(f.local(5.0, 6.0), (5.0, 6.0));
     }
 }

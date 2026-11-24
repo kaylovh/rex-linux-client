@@ -32,7 +32,7 @@ use crate::keys::gui_command;
 use crate::machines::{ConnState, MachineSpec, StartChoice, after_reconnect, start_choice, state_target, status_line};
 use crate::palette::{PaletteAction, PaletteEntry, PaletteSession, palette_entries, session_name};
 use crate::file_panel::{FilePanel, PanelEvent};
-use crate::dock::{Docks, Layout, Panel, Rect, Side};
+use crate::dock::{Docks, Frame, Layout, Panel, Rect, Side};
 use crate::preview::{PreviewEvent, PreviewPanel};
 use crate::transfers::{Direction as XferDirection, NewTransfer, Queue, State as XferState, TransferId};
 use files::transfer::{CopyError, Flow, ItemKind, Progress as XferProgress, copy_file, copy_tree, plan_tree, unique_name};
@@ -282,6 +282,9 @@ pub struct Workspace {
     docks: Docks,
     /// A dock edge, a divider or a panel being dragged.
     dock_drag: Option<DockDrag>,
+    /// The app's insets in the window [left, top, right, bottom]: the border and shadow a
+    /// client-decorated window draws around it. Measured as it paints.
+    frame_insets: Rc<Cell<[f32; 4]>>,
     /// The status bar menu for moving a panel.
     dock_menu: Option<Panel>,
     /// Preview tabs last seen (the preview opens when one is added, closes with the last).
@@ -397,6 +400,7 @@ impl Workspace {
             transfers: Queue::default(),
             docks,
             dock_drag: None,
+            frame_insets: Rc::new(Cell::new([0.0; 4])),
             dock_menu: None,
             preview_tabs: 0,
             transfer_fs: std::collections::HashMap::new(),
@@ -2864,6 +2868,12 @@ impl Workspace {
         }
     }
 
+    /// Where the app sits in the window, for reading pointer positions.
+    fn frame(&self, window: &Window) -> Frame {
+        let v = window.viewport_size();
+        Frame::from_insets((f32::from(v.width), f32::from(v.height)), self.frame_insets.get())
+    }
+
     /// A panel's thin title bar: its name, a button that hides it, and the grip to drag it by.
     fn panel_title(&self, p: Panel, cx: &mut Context<Self>) -> Stateful<Div> {
         let ui = crate::theme::ui();
@@ -2882,8 +2892,8 @@ impl Workspace {
             .cursor_grab()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let at = (f32::from(e.position.x), f32::from(e.position.y));
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    let at = this.frame(window).local(f32::from(e.position.x), f32::from(e.position.y));
                     this.dock_drag = Some(DockDrag::Move { panel: p, from: at, at, moved: false, from_bar: false });
                     cx.stop_propagation();
                     cx.notify();
@@ -2937,26 +2947,34 @@ impl Workspace {
             };
             if i > 0 {
                 cell = if vertical { cell.border_t_1() } else { cell.border_l_1() }.border_color(rgb(ui.border));
-                let divider = div()
-                    .id(SharedString::from(format!("dock-split-{side:?}-{i}")))
-                    .absolute()
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.dock_drag = Some(DockDrag::Split(side, i - 1, origin, length));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    );
-                cell = cell.child(if vertical {
-                    divider.left_0().right_0().top(px(-3.)).h(px(6.)).cursor_row_resize()
-                } else {
-                    divider.top_0().bottom_0().left(px(-3.)).w(px(6.)).cursor_col_resize()
-                });
             }
             cell = cell.child(self.panel_title(p, cx)).child(div().flex_1().min_h_0().w_full().overflow_hidden().child(self.panel_view(p, cx)));
             dock = dock.child(cell);
+        }
+        // The dividers go over the cells (which clip what reaches past them), in dock pixels.
+        let (ox, oy) = match side {
+            Side::Left => (0.0, 0.0),
+            Side::Right => (lay.w - lay.right, 0.0),
+            Side::Bottom => (lay.left, lay.body_h - lay.bottom),
+        };
+        for (i, g) in self.docks.dividers(lay, side) {
+            let divider = div()
+                .id(SharedString::from(format!("dock-split-{side:?}-{i}")))
+                .absolute()
+                .left(px(g.x - ox))
+                .top(px(g.y - oy))
+                .w(px(g.w))
+                .h(px(g.h))
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.dock_drag = Some(DockDrag::Split(side, i, origin, length));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
+            dock = dock.child(if vertical { divider.cursor_row_resize() } else { divider.cursor_col_resize() });
         }
         let size = match side {
             Side::Left => lay.left,
@@ -3003,12 +3021,21 @@ impl Workspace {
                 // The click itself is read by the drag layer (a release without a move).
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        let at = (f32::from(e.position.x), f32::from(e.position.y));
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        let at = this.frame(window).local(f32::from(e.position.x), f32::from(e.position.y));
                         this.dock_menu = None;
                         this.dock_drag = Some(DockDrag::Move { panel: p, from: at, at, moved: false, from_bar: true });
                         cx.stop_propagation();
                         cx.notify();
+                    }),
+                )
+                // A quick tap can be let go before the drag layer is drawn.
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        if matches!(this.dock_drag, Some(DockDrag::Move { panel, moved: false, from_bar: true, .. }) if panel == p) {
+                            this.finish_dock_drag(true, window, cx);
+                        }
                     }),
                 )
                 .child(
@@ -3067,8 +3094,8 @@ impl Workspace {
         let Some(drag) = self.dock_drag.take() else { return };
         if let (true, DockDrag::Move { panel, at, moved, from_bar, .. }) = (drop, drag) {
             if moved {
-                let size = window.viewport_size();
-                let lay = self.docks.layout(f32::from(size.width), f32::from(size.height));
+                let f = self.frame(window);
+                let lay = self.docks.layout(f.w, f.h);
                 if let Some(d) = self.docks.drop_at(&lay, panel, at.0, at.1) {
                     let was_open = self.docks.is_open(panel);
                     self.docks.place(panel, d);
@@ -3105,6 +3132,7 @@ impl Workspace {
                     return;
                 }
                 let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
+                let (lx, ly) = this.frame(window).local(x, y);
                 match drag {
                     DockDrag::Edge(side, start, size) => {
                         let next = match side {
@@ -3115,12 +3143,12 @@ impl Workspace {
                         this.docks.resize_side(side, next);
                     }
                     DockDrag::Split(side, i, origin, length) => {
-                        let along = if side == Side::Bottom { x } else { y };
+                        let along = if side == Side::Bottom { lx } else { ly };
                         this.docks.set_split(side, i, (along - origin) / length);
                     }
                     DockDrag::Move { panel, from, moved, from_bar, .. } => {
-                        let moved = moved || (x - from.0).abs() + (y - from.1).abs() > 4.0;
-                        this.dock_drag = Some(DockDrag::Move { panel, from, at: (x, y), moved, from_bar });
+                        let moved = moved || (lx - from.0).abs() + (ly - from.1).abs() > 4.0;
+                        this.dock_drag = Some(DockDrag::Move { panel, from, at: (lx, ly), moved, from_bar });
                     }
                 }
                 cx.notify();
@@ -3131,8 +3159,8 @@ impl Workspace {
             DockDrag::Edge(..) | DockDrag::Split(..) => layer.cursor_col_resize(),
             DockDrag::Move { moved: false, .. } => layer,
             DockDrag::Move { panel, at, .. } => {
-                let size = window.viewport_size();
-                let lay = self.docks.layout(f32::from(size.width), f32::from(size.height));
+                let f = self.frame(window);
+                let lay = self.docks.layout(f.w, f.h);
                 let target = self.docks.drop_at(&lay, panel, at.0, at.1);
                 let tint = |c: u32, a: u32| rgba((c << 8) | a);
                 layer = layer.cursor_grabbing();
@@ -3240,8 +3268,24 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_preview_dock(cx);
-        let size = window.viewport_size();
-        let lay = self.docks.layout(f32::from(size.width), f32::from(size.height));
+        let f = self.frame(window);
+        let lay = self.docks.layout(f.w, f.h);
+        let insets = self.frame_insets.clone();
+        // Measures where the app sits in the window (for pointer positions and layout).
+        let measure = canvas(
+            move |b, window, _| {
+                let v = window.viewport_size();
+                let (x, y, w, h) = (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height));
+                let next = [x, y, (f32::from(v.width) - x - w).max(0.0), (f32::from(v.height) - y - h).max(0.0)];
+                if insets.get() != next {
+                    insets.set(next);
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         let prefix = self.prefix.then(|| t("Ctrl-b … (press a key: c new tab, % split, z zoom, : palette)", "Ctrl-b …(再按一个键:c 新 tab、% 分屏、z 放大、: 命令面板)"));
         let conn = self.shown_machine().and_then(|m| m.conn.text().map(|s| format!("{}: {s}", m.spec.name)));
         let status = status_line(prefix, self.banner.as_deref(), conn.as_deref(), &self.notices);
@@ -3281,6 +3325,7 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .child(measure)
             .child(body)
             .child(self.render_status_bar(status, cx))
             .children(self.render_dock_menu(cx))
