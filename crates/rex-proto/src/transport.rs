@@ -148,6 +148,38 @@ impl Endpoint {
         Endpoint::Unix(PathBuf::from(format!("/run/user/{uid}/rex/server.sock")))
     }
 
+    /// Ends the shared ssh connection (ControlMaster) this address goes through, if it has
+    /// one, so the next connect makes a fresh one: after a sleep or a network change the old
+    /// one can hang without failing. Waits at most a few seconds.
+    pub fn drop_shared(&self) {
+        let Some(argv) = self.shared_exit_argv() else { return };
+        let Ok(mut child) = Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+            return;
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < until {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// `ssh <options> -O exit <host>` for an ssh command with a ControlPath, else None.
+    fn shared_exit_argv(&self) -> Option<Vec<String>> {
+        let Endpoint::Command(argv) = self else { return None };
+        if argv.first().map(String::as_str) != Some("ssh") || argv.len() < 3 || !argv.iter().any(|a| a.starts_with("ControlPath=")) {
+            return None;
+        }
+        // The last word is the remote command, the one before it the host.
+        let host = argv[argv.len() - 2].clone();
+        let mut out = argv[..argv.len() - 2].to_vec();
+        out.extend(["-O".to_string(), "exit".to_string(), host]);
+        Some(out)
+    }
+
     /// Opens a byte stream. A command that writes nothing within `timeout` is killed, so a
     /// hung ssh can't block forever; one that exits early fails the first read with the last
     /// line it wrote to stderr.
@@ -209,7 +241,14 @@ impl Endpoint {
                     closer: Arc::new(move || {
                         let mut c = closer_child.lock().unwrap();
                         let _ = c.kill();
-                        let _ = c.try_wait();
+                        if let Ok(None) = c.try_wait() {
+                            // Not gone yet: reap it in the background, so no zombie is left.
+                            let child = closer_child.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(100));
+                                let _ = child.lock().unwrap().wait();
+                            });
+                        }
                     }),
                 })
             }
@@ -257,7 +296,8 @@ fn ssh_argv(rest: &str) -> Option<(Vec<String>, String)> {
     }
     let control_path = runtime_dir().join("rexa-desktop-%C");
     let mut argv: Vec<String> = [
-        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=2",
         "-o", "ControlMaster=auto", "-o",
     ]
     .iter()
@@ -333,6 +373,20 @@ mod tests {
         assert!(a.iter().any(|x| x == "ControlPersist=60"));
         assert!(a.iter().any(|x| x.starts_with("ControlPath=") && x.ends_with("/rexa-desktop-%C")));
         assert_eq!(a[0], "ssh");
+    }
+
+    #[test]
+    fn shared_connection_exit_command() {
+        let ep = Endpoint::parse("ssh://me@box:2222").unwrap();
+        let a = ep.shared_exit_argv().unwrap();
+        assert_eq!(&a[a.len() - 3..], ["-O", "exit", "me@box"]);
+        assert!(a.iter().any(|x| x.starts_with("ControlPath=")));
+        assert!(a.windows(2).any(|w| w == ["-p", "2222"]));
+        assert!(!a.iter().any(|x| x.contains("dial-stdio")));
+        assert_eq!(Endpoint::parse("devbox").unwrap().shared_exit_argv(), None);
+        assert_eq!(Endpoint::parse("/tmp/x.sock").unwrap().shared_exit_argv(), None);
+        // Nothing to do, and it returns.
+        Endpoint::parse("unix:///tmp/x.sock").unwrap().drop_shared();
     }
 
     #[test]

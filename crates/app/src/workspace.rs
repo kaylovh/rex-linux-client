@@ -47,7 +47,7 @@ use std::time::Instant;
 use crate::locate::{Source, cd_command, restorable, source_for_block, source_for_machine, source_tag};
 use crate::machines::machine_specs;
 use crate::panes::{PaneEntry, PaneSet, PaneStatus, diff};
-use crate::settings_view::{HostGroup, SettingsEvent, SettingsView, terminal_config};
+use crate::settings_view::{HostGroup, ServerInfo as SettingsServer, ServerMachine, SettingsEvent, SettingsView, terminal_config};
 
 const SHELL: &str = "com.superlogical.terminal.shell";
 
@@ -276,6 +276,11 @@ pub struct Workspace {
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     fetching_view: bool,
+    /// What each tab was named by the app (not the user), so renaming it back isn't taken for
+    /// the user's rename.
+    tab_names: std::collections::HashMap<String, String>,
+    /// Blocks whose title and program were asked for (once per shown session).
+    captions_asked: std::collections::HashSet<String>,
     modal: Modal,
     transfers: Queue,
     /// Where the panels sit (status bar toggles, drag to resize).
@@ -396,6 +401,8 @@ impl Workspace {
             focus,
             _subs: vec![key_sub],
             fetching_view: false,
+            tab_names: Default::default(),
+            captions_asked: Default::default(),
             modal: Modal::None,
             transfers: Queue::default(),
             docks,
@@ -495,6 +502,19 @@ impl Workspace {
             m.tasks.push(task);
         }
         cx.notify();
+    }
+
+    /// The Reconnect button: hurries a connection that is already trying again, else connects
+    /// anew.
+    fn reconnect_machine(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.machine(&key) else { return };
+        match (&m.conn, m.control.clone()) {
+            (ConnState::Reconnecting, Some(c)) => {
+                cx.background_spawn(async move { c.reconnect_now() }).detach();
+            }
+            (ConnState::Connecting, _) => {}
+            _ => self.connect_machine(key, window, cx),
+        }
     }
 
     fn machine_connected(
@@ -633,6 +653,7 @@ impl Workspace {
         self.active_window = None;
         self.focused_block = None;
         self.fetching_view = false;
+        self.captions_asked.clear();
         // The next session's terminals get the file panel anew (their connection may be new).
         self.last_follow = None;
     }
@@ -817,6 +838,10 @@ impl Workspace {
     }
 
     fn sync_tabs(&mut self, view: &Value, active: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let (captions, home) = match self.shown_machine() {
+            Some(m) => (m.model.captions.clone(), m.model.home.clone()),
+            None => Default::default(),
+        };
         let wanted: Vec<(String, String)> = view["windows"]
             .as_array()
             .into_iter()
@@ -824,10 +849,11 @@ impl Workspace {
             .enumerate()
             .filter_map(|(i, w)| {
                 let id = w["window_id"].as_str()?.to_string();
-                let label = w["label"].as_str().filter(|l| !l.is_empty()).map(str::to_string).unwrap_or_else(|| format!("{}", i + 1));
-                Some((id, label))
+                Some((id, rex_client::model::window_name(w, i, &captions, home.as_deref())))
             })
             .collect();
+        self.tab_names = wanted.iter().cloned().collect();
+        self.ask_captions(view, window, cx);
         self.tabs.update(cx, |tabs, cx| {
             let have: Vec<(String, String)> = tabs.tabs().iter().map(|t| (t.id().to_string(), t.label().to_string())).collect();
             if have != wanted {
@@ -853,6 +879,63 @@ impl Workspace {
         let _ = window;
     }
 
+    /// Names the tabs again from the held view (a title or program changed).
+    fn resync_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.view().cloned() else { return };
+        let active = self.active_window.clone();
+        self.sync_tabs(&view, active.as_deref(), window, cx);
+        cx.notify();
+    }
+
+    /// Asks once for the title and program of each window's focused block: until one changes,
+    /// no event says what they are.
+    fn ask_captions(&mut self, view: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(control), Some(sid)) = (self.control(), self.sid()) else { return };
+        let blocks: Vec<String> = view["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| rex_client::model::is_default_window_label(w["label"].as_str().unwrap_or(""), w["window_id"].as_str().unwrap_or("")))
+            .filter_map(|w| w["focused_block_id"].as_str().map(str::to_string))
+            .filter(|b| !self.captions_asked.contains(b))
+            .collect();
+        if blocks.is_empty() {
+            return;
+        }
+        self.captions_asked.extend(blocks.iter().cloned());
+        let key = self.shown.clone();
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let got = cx
+                .background_spawn(async move {
+                    blocks
+                        .into_iter()
+                        .map(|b| {
+                            let ids = json!({"session_id": sid, "block_id": b});
+                            let title = control.call("com.superlogical.terminal.title", ids.clone()).ok();
+                            let process = control.call("com.superlogical.terminal.process", ids).ok();
+                            (b, title, process)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.shown != key {
+                    return;
+                }
+                let Some(m) = this.shown_mut() else { return };
+                for (b, title, process) in got {
+                    if let Some(p) = process {
+                        m.model.set_process(&b, &p);
+                    }
+                    if let Some(t) = title.as_ref().and_then(|t| t["title"].as_str()) {
+                        m.model.captions.entry(b).or_default().title = t.to_string();
+                    }
+                }
+                this.resync_tabs(window, cx);
+            });
+        }));
+    }
+
     fn on_tab_event(&mut self, _tabs: &Entity<TabsState>, ev: &TabsEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sid) = self.sid() else { return };
         let in_view = |id: &str| {
@@ -874,7 +957,10 @@ impl Workspace {
                 let current = self.view().and_then(|v| {
                     v["windows"].as_array()?.iter().find(|w| w["window_id"] == id.as_ref())?["label"].as_str().map(str::to_string)
                 });
+                // The app renamed it (a program set a title): nothing to save.
+                let by_app = label.is_some() && label.as_ref() == self.tab_names.get(id.as_ref());
                 if let Some(l) = label
+                    && !by_app
                     && Some(&l) != current.as_ref()
                 {
                     self.send("session.set_window_label", json!({"session_id": sid, "window_id": id.as_ref(), "label": l}));
@@ -940,7 +1026,7 @@ impl Workspace {
             }
         }
         for b in add {
-            self.panes.entries.insert(b.clone(), PaneEntry { terminal: None, status: PaneStatus::Connecting, recovering: false, tasks: Vec::new() });
+            self.panes.entries.insert(b.clone(), PaneEntry { terminal: None, status: PaneStatus::Connecting, recovering: false, tasks: Vec::new(), kicker: None });
             self.start_pane(b, false, window, cx);
         }
     }
@@ -1006,6 +1092,7 @@ impl Workspace {
             self.modal = Modal::None;
         }
         let (source, events) = RexSource::new(block.clone(), attached);
+        entry.kicker = Some(source.kicker());
         let engine = source.engine();
         let terminal = cx.new(|cx| TerminalState::new(engine, terminal_config(&self.settings.font), window, cx));
         cx.observe_in(&terminal, window, |this, _, window, cx| {
@@ -1105,6 +1192,15 @@ impl Workspace {
                         self.last_follow = None;
                         self.recover_all(window, cx);
                     }
+                } else if shown {
+                    // The same client again, but the panes' streams went over the same dead
+                    // way and may hang without noticing: make them resume now.
+                    for e in self.panes.entries.values() {
+                        if let Some(k) = &e.kicker {
+                            k.kick();
+                        }
+                    }
+                    self.refetch_view(window, cx);
                 }
             }
             Some("rexa_disconnected") => m.conn = ConnState::Failed(t("disconnected", "连接已断开").into()),
@@ -1122,8 +1218,41 @@ impl Workspace {
                     }));
                 }
             }
+            // A program copied text (OSC 52): put it on this computer's clipboard, as the Rex app
+            // does. A copy too big for the event is read with clipboard_read.
+            Some("block_event") if shown && ev["payload"]["name"] == "clipboard_written" => {
+                let p = &ev["payload"]["payload"];
+                if let Some(text) = p["text"].as_str() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                } else if p["bytes"].as_u64().unwrap_or(0) > 0
+                    && let (Some(id), Some(block), Some(sid), Some(c)) = (p["id"].as_u64(), ev["payload"]["block_id"].as_str(), ev["session_id"].as_str(), m.control.clone())
+                {
+                    let (sid, block) = (sid.to_string(), block.to_string());
+                    self.tasks.push(cx.spawn(async move |_, cx| {
+                        // In parts, as the server hands them out, up to 16 MiB.
+                        let got = cx
+                            .background_spawn(async move {
+                                let mut text = String::new();
+                                loop {
+                                    let args = json!({"id": id, "offset": text.len(), "max_bytes": 983040});
+                                    let v = c.call("com.superlogical.terminal.clipboard_read", json!({"session_id": sid, "block_id": block, "args": args})).ok()?;
+                                    let part = v["data"].as_str()?;
+                                    text.push_str(part);
+                                    if v["eof"] == true || part.is_empty() || text.len() > 16 << 20 {
+                                        return Some(text);
+                                    }
+                                }
+                            })
+                            .await;
+                        if let Some(text) = got {
+                            let _ = cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+                        }
+                    }));
+                }
+            }
             _ => match m.model.apply_event(&ev) {
                 Effect::RefetchView(_) if shown => self.refetch_view(window, cx),
+                Effect::CaptionChanged if shown => self.resync_tabs(window, cx),
                 Effect::SessionsChanged if shown => {
                     if let Some(cur) = m.model.current.clone()
                         && !m.model.sessions.iter().any(|s| s.id == cur)
@@ -2222,19 +2351,60 @@ impl Workspace {
                 default_visible: shown_by_default(&m.spec),
             })
             .collect();
-        let view = cx.new(|cx| SettingsView::new(&settings, pinned, groups, window, cx));
+        let servers: Vec<ServerMachine> = self
+            .machines
+            .iter()
+            .map(|m| ServerMachine { key: m.spec.key.clone(), name: m.spec.name.clone(), connected: m.conn == ConnState::Connected })
+            .collect();
+        let view = cx.new(|cx| SettingsView::new(&settings, pinned, groups, servers, window, cx));
         let sub = cx.subscribe_in(&view, window, |this, view, ev: &SettingsEvent, window, cx| match ev {
-            SettingsEvent::Cancel => this.close_settings(window, cx),
-            SettingsEvent::Save(s) => {
-                if let Err(e) = this.apply_settings(s.clone(), window, cx) {
-                    view.update(cx, |v, cx| v.set_error(e, cx));
-                } else {
-                    this.close_settings(window, cx);
-                }
-            }
+            SettingsEvent::Close => this.close_settings(window, cx),
+            SettingsEvent::Save(s) => match this.apply_settings(s.clone(), window, cx) {
+                Err(e) => view.update(cx, |v, cx| v.set_error(e, cx)),
+                Ok(()) => view.update(cx, |v, cx| v.saved(s.clone(), cx)),
+            },
+            SettingsEvent::LoadServer(key) => this.load_settings_server(view.clone(), key.clone(), window, cx),
+            SettingsEvent::ReloadConfig(key) => this.settings_reload_config(view.clone(), key.clone(), window, cx),
         });
+        if let Some(key) = view.read(cx).server_key() {
+            self.load_settings_server(view.clone(), key, window, cx);
+        }
+        view.read(cx).focus_handle(cx).focus(window, cx);
         self.set_modal(Modal::Settings { view, _sub: sub }, cx);
         cx.notify();
+    }
+
+    /// Asks a machine's server about itself for the settings' Server page.
+    fn load_settings_server(&mut self, view: Entity<SettingsView>, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(control) = self.machine(&key).filter(|m| m.conn == ConnState::Connected).and_then(|m| m.control.clone()) else {
+            view.update(cx, |v, cx| v.set_server_info(&key, SettingsServer::NotConnected, cx));
+            return;
+        };
+        self.tasks.push(cx.spawn_in(window, async move |_, cx| {
+            let info = cx
+                .background_spawn(async move {
+                    let call = |m: &str| control.call(m, json!({})).map_err(|e| e.to_string());
+                    match (call("server.version"), call("server.status"), call("client.list")) {
+                        (Ok(version), Ok(status), Ok(clients)) => SettingsServer::Ready { version, status, clients },
+                        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => SettingsServer::Failed(e),
+                    }
+                })
+                .await;
+            let _ = view.update(cx, |v, cx| v.set_server_info(&key, info, cx));
+        }));
+    }
+
+    fn settings_reload_config(&mut self, view: Entity<SettingsView>, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(control) = self.machine(&key).and_then(|m| m.control.clone()) else { return };
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { control.call("server.config_reload", json!({})) }).await;
+            let text = match result {
+                Ok(v) => crate::server_info::reload_text(&v),
+                Err(e) => format!("{}{e}", t("Can't reload the config: ", "无法重新加载配置:")),
+            };
+            let _ = view.update(cx, |v, cx| v.set_server_message(&key, text, cx));
+            let _ = this.update_in(cx, |this, window, cx| this.load_settings_server(view.clone(), key.clone(), window, cx));
+        }));
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2383,17 +2553,34 @@ impl Workspace {
                     .into_any_element(),
             ),
             Modal::Settings { view, .. } => Some(
-                Dialog::new("settings")
-                    .open(true)
-                    .title(t("Settings", "设置"))
-                    .w(px(640.))
-                    .track_focus(&view.focus_handle(cx))
-                    .on_open_change(move |open, window, cx| {
-                        if !open {
-                            let _ = this.update(cx, |this, cx| this.close_settings(window, cx));
-                        }
+                // A window-like sheet over a dimmed backdrop; a click outside closes it.
+                div()
+                    .id("settings-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(gpui_kit::hsla(0., 0., 0., 0.45))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.close_settings(window, cx));
                     })
-                    .child(view.clone())
+                    .child(
+                        div()
+                            .id("settings-sheet")
+                            .w(relative(0.92))
+                            .max_w(px(1100.))
+                            .h(relative(0.9))
+                            .max_h(px(820.))
+                            .rounded_xl()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgb(crate::theme::ui().border))
+                            .shadow_2xl()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(view.clone()),
+                    )
                     .into_any_element(),
             ),
             Modal::ServerInfo { machine, rows, message } => {
@@ -2589,12 +2776,12 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| this.open_server_info(k.clone(), window, cx))),
                 );
             }
-            if matches!(m.conn, ConnState::Failed(_)) {
+            if matches!(m.conn, ConnState::Failed(_) | ConnState::Reconnecting) {
                 let k = key.clone();
                 group = group.child(
                     SidebarMenuButton::new(SharedString::from(format!("retry-{key}")))
-                        .label(t("Retry", "重试"))
-                        .on_click(cx.listener(move |this, _, window, cx| this.connect_machine(k.clone(), window, cx))),
+                        .label(t("Reconnect now", "立即重连"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.reconnect_machine(k.clone(), window, cx))),
                 );
             }
             let shown = self.shown.as_deref() == Some(key.as_str());
@@ -2683,7 +2870,22 @@ impl Workspace {
                     c = c.child(bar);
                 }
                 if let Some(text) = self.panes.status(&p.block_id).text() {
-                    c = c.child(div().absolute().bottom_0().left_0().right_0().px_2().bg(rgb(crate::theme::ui().elevated)).text_sm().text_color(rgb(crate::theme::ui().text)).child(text));
+                    c = c.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .bg(rgb(crate::theme::ui().elevated))
+                            .text_sm()
+                            .text_color(rgb(crate::theme::ui().text))
+                            .child(text)
+                            .children(self.pane_retry(&p.block_id, cx)),
+                    );
                 }
                 c
             }
@@ -2691,10 +2893,13 @@ impl Workspace {
                 div()
                     .size_full()
                     .flex()
+                    .flex_col()
+                    .gap_2()
                     .items_center()
                     .justify_center()
                     .text_color(rgb(crate::theme::ui().muted))
-                    .child(self.panes.status(&p.block_id).text().unwrap_or_default()),
+                    .child(self.panes.status(&p.block_id).text().unwrap_or_default())
+                    .children(self.pane_retry(&p.block_id, cx)),
             ),
             (false, _) => cell.child(
                 div()
@@ -2706,6 +2911,70 @@ impl Workspace {
                     .child(format!("{} {}", p.label, t("(not a terminal)", "(不是终端)"))),
             ),
         }
+    }
+
+    /// A button to try a pane's stream again, for a pane that gave up or is waiting.
+    fn pane_retry(&self, block_id: &str, cx: &mut Context<Self>) -> Option<Button> {
+        if !matches!(self.panes.status(block_id), PaneStatus::Failed(_) | PaneStatus::Reconnecting) {
+            return None;
+        }
+        let b = block_id.to_string();
+        Some(Button::new(SharedString::from(format!("pane-retry-{block_id}"))).ghost().size(ButtonSize::Xs).label(t("Retry", "重试")).on_click(cx.listener(
+            move |this, _, window, cx| {
+                // The way to the server is down: hurry that first; the panes follow it.
+                let down = this.shown_machine().filter(|m| m.conn != ConnState::Connected).map(|m| m.spec.key.clone());
+                if let Some(k) = down {
+                    this.reconnect_machine(k, window, cx);
+                } else if let Some(e) = this.panes.entries.get_mut(&b) {
+                    e.status = PaneStatus::Reconnecting;
+                    e.recovering = false;
+                    e.tasks.clear();
+                    this.start_pane(b.clone(), true, window, cx);
+                }
+                cx.notify();
+            },
+        )))
+    }
+
+    /// Over the terminals while the shown machine's connection is down: says so, with a button.
+    fn connection_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let m = self.shown_machine()?;
+        let text = match &m.conn {
+            ConnState::Connected => return None,
+            ConnState::Reconnecting => t("Connection lost. Reconnecting…", "连接已断开,正在重连…").to_string(),
+            other => other.text()?,
+        };
+        let key = m.spec.key.clone();
+        let ui = crate::theme::ui();
+        Some(
+            div()
+                .absolute()
+                .top_2()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(ui.border))
+                        .bg(rgb(ui.elevated))
+                        .text_sm()
+                        .text_color(rgb(ui.text))
+                        .shadow_md()
+                        .max_w(px(720.))
+                        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} — {text}", m.spec.name)))
+                        .child(Button::new("banner-reconnect").flex_none().primary().size(ButtonSize::Xs).label(t("Reconnect now", "立即重连")).on_click(cx.listener(
+                            move |this, _, window, cx| this.reconnect_machine(key.clone(), window, cx),
+                        ))),
+                ),
+        )
     }
 
     fn render_panes(&self, cx: &mut Context<Self>) -> Div {
@@ -2752,6 +3021,9 @@ impl Workspace {
         }
         for p in self.layout.panes.iter().filter(|p| p.floating) {
             root = root.child(self.pane_cell(p, cx));
+        }
+        if let Some(b) = self.connection_banner(cx) {
+            root = root.child(b);
         }
         root
     }

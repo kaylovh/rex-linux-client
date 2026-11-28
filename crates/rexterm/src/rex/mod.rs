@@ -35,12 +35,41 @@ pub struct RexSource {
     block: BlockRef,
     attached: Attached,
     events: async_channel::Sender<RexEvent>,
+    shared: Arc<Shared>,
+}
+
+/// Drops a pane's stream connection without ending the stream, so it resumes over a fresh
+/// connection (or asks to be attached again): for when the control connection found the
+/// way to the server dead, which leaves this one hanging too.
+#[derive(Clone)]
+pub struct Kicker(Arc<Shared>);
+
+impl Kicker {
+    pub fn kick(&self) {
+        if self.0.closing.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(c) = self.0.conn_closer.lock().unwrap().as_ref() {
+            c();
+        }
+    }
 }
 
 impl RexSource {
     pub fn new(block: BlockRef, attached: Attached) -> (RexSource, async_channel::Receiver<RexEvent>) {
         let (events, rx) = async_channel::unbounded();
-        (RexSource { block, attached, events }, rx)
+        let shared = Arc::new(Shared {
+            closing: AtomicBool::new(false),
+            closed_code: Mutex::new(None),
+            conn_closer: Mutex::new(None),
+            resize: Mutex::new((0, None)),
+            cell: Mutex::new((8, 16)),
+        });
+        (RexSource { block, attached, events, shared }, rx)
+    }
+
+    pub fn kicker(&self) -> Kicker {
+        Kicker(self.shared.clone())
     }
 
     /// An engine that starts from the stream's snapshot and takes its size from the stream.
@@ -52,14 +81,7 @@ impl RexSource {
 
 impl ByteSource for RexSource {
     fn start(self: Box<Self>, sink: ByteSink, _viewport: Viewport) -> io::Result<Box<dyn ByteHandle>> {
-        let RexSource { block, attached, events } = *self;
-        let shared = Arc::new(Shared {
-            closing: AtomicBool::new(false),
-            closed_code: Mutex::new(None),
-            conn_closer: Mutex::new(None),
-            resize: Mutex::new((0, None)),
-            cell: Mutex::new((8, 16)),
-        });
+        let RexSource { block, attached, events, shared } = *self;
         let reader = Reader { block: block.clone(), sink, events, shared: shared.clone() };
         std::thread::Builder::new().name("rex-terminal".into()).spawn(move || reader.run(attached))?;
         Ok(Box::new(RexHandle { block, shared }))

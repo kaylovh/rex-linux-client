@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -57,6 +57,29 @@ impl From<io::Error> for ConnectError {
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How the connection notices it is dead when nothing says so (a laptop that slept, a
+/// network that went away under ssh): after `idle` without a message, or right after the
+/// machine wakes, it asks the server something; no answer within `probe` drops the
+/// connection, which then reconnects.
+#[derive(Debug, Clone, Copy)]
+pub struct Liveness {
+    pub tick: Duration,
+    pub idle: Duration,
+    pub probe: Duration,
+}
+
+impl Default for Liveness {
+    fn default() -> Self {
+        Liveness { tick: Duration::from_secs(2), idle: Duration::from_secs(20), probe: Duration::from_secs(8) }
+    }
+}
+
+/// Whether the machine slept between two ticks: the wall clock moved on further than the
+/// monotonic one, which stands still during suspend on Linux and macOS.
+pub fn slept(mono: Duration, wall: Option<Duration>, tick: Duration) -> bool {
+    wall.is_some_and(|w| w > mono + tick.max(Duration::from_secs(3)))
+}
+
 type Reply = Result<Value, CallError>;
 
 pub struct Control {
@@ -72,6 +95,15 @@ pub struct Control {
     max_message: AtomicU64,
     events_tx: async_channel::Sender<Value>,
     events_rx: async_channel::Receiver<Value>,
+    /// When the last message came in.
+    last_rx: Mutex<Instant>,
+    /// Between a welcome and the connection dropping.
+    up: AtomicBool,
+    /// Bumped on each new connection, so a late probe doesn't drop a newer one.
+    generation: AtomicU64,
+    /// Reconnect at once instead of waiting out the backoff.
+    hurry: AtomicBool,
+    liveness: Liveness,
 }
 
 struct Welcome {
@@ -118,6 +150,10 @@ fn handshake(ep: &Endpoint, name: &str, token: Option<&str>) -> Result<Welcome, 
 
 impl Control {
     pub fn connect(ep: Endpoint, client_name: &str) -> Result<Arc<Control>, ConnectError> {
+        Self::connect_with(ep, client_name, Liveness::default())
+    }
+
+    pub fn connect_with(ep: Endpoint, client_name: &str, liveness: Liveness) -> Result<Arc<Control>, ConnectError> {
         let w = handshake(&ep, client_name, None)?;
         let (events_tx, events_rx) = async_channel::unbounded();
         let ctl = Arc::new(Control {
@@ -132,11 +168,55 @@ impl Control {
             max_message: AtomicU64::new(w.max_message),
             events_tx,
             events_rx,
+            last_rx: Mutex::new(Instant::now()),
+            up: AtomicBool::new(true),
+            generation: AtomicU64::new(0),
+            hurry: AtomicBool::new(false),
+            liveness,
         });
         let c = ctl.clone();
         let reader = w.reader;
         std::thread::Builder::new().name("rex-control".into()).spawn(move || c.read_loop(reader))?;
+        // The watchdog holds only a weak reference: it ends with the connection.
+        let weak = Arc::downgrade(&ctl);
+        std::thread::Builder::new().name("rex-watchdog".into()).spawn(move || watchdog(weak, liveness))?;
         Ok(ctl)
+    }
+
+    /// Drops the connection now and reconnects without waiting (a "Reconnect" button).
+    pub fn reconnect_now(&self) {
+        self.hurry.store(true, Ordering::Release);
+        self.drop_dead();
+    }
+
+    /// Whether the connection is up (not between a drop and the next welcome).
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::Acquire)
+    }
+
+    /// Gives up on a connection that stopped answering: ends the shared ssh connection under
+    /// it (which may hang the same way) and shuts it, so the reader reconnects.
+    fn drop_dead(&self) {
+        self.ep.drop_shared();
+        self.writer.lock().unwrap().clone().shutdown();
+    }
+
+    /// One watchdog look: probe a quiet or just-woken connection, drop it if it doesn't answer.
+    fn check(&self, woke: bool) {
+        if self.closing.load(Ordering::Acquire) || !self.up.load(Ordering::Acquire) {
+            return;
+        }
+        let quiet = self.last_rx.lock().unwrap().elapsed() >= self.liveness.idle;
+        if !woke && !quiet {
+            return;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Err(CallError::Timeout) = self.call_within("server.version", Value::Null, self.liveness.probe)
+            && self.generation.load(Ordering::Acquire) == generation
+            && !self.closing.load(Ordering::Acquire)
+        {
+            self.drop_dead();
+        }
     }
 
     fn send_request(&self, id: u64, method: &str, payload: Value) -> io::Result<()> {
@@ -150,6 +230,10 @@ impl Control {
 
     /// Blocking call; the response's payload, or why there is none.
     pub fn call(&self, method: &str, payload: Value) -> Result<Value, CallError> {
+        self.call_within(method, payload, CALL_TIMEOUT)
+    }
+
+    fn call_within(&self, method: &str, payload: Value, timeout: Duration) -> Result<Value, CallError> {
         let id = self.next_id.fetchadd();
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -157,7 +241,7 @@ impl Control {
             self.pending.lock().unwrap().remove(&id);
             return Err(CallError::Closed);
         }
-        match rx.recv_timeout(CALL_TIMEOUT) {
+        match rx.recv_timeout(timeout) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.pending.lock().unwrap().remove(&id);
@@ -223,6 +307,7 @@ impl Control {
     fn read_loop(self: Arc<Self>, mut reader: WsReader) {
         loop {
             self.read_until_closed(&mut reader);
+            self.up.store(false, Ordering::Release);
             self.fail_pending();
             if self.closing.load(Ordering::Acquire) {
                 break;
@@ -242,6 +327,7 @@ impl Control {
                 Ok(Message::Binary(_)) => continue,
                 Ok(Message::Close { .. }) | Err(_) => return,
             };
+            *self.last_rx.lock().unwrap() = Instant::now();
             let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
             match v["type"].as_str() {
                 Some("response") => {
@@ -271,7 +357,14 @@ impl Control {
         self.emit(json!({"type": "rexa_reconnecting"}));
         let mut delay = Duration::from_millis(200);
         while !self.closing.load(Ordering::Acquire) {
-            std::thread::sleep(delay);
+            // In small steps, so "reconnect now" and close() don't wait out the backoff.
+            let until = Instant::now() + delay;
+            while Instant::now() < until && !self.hurry.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if self.hurry.swap(false, Ordering::AcqRel) {
+                delay = Duration::from_millis(200);
+            }
             if self.closing.load(Ordering::Acquire) {
                 return None;
             }
@@ -288,10 +381,29 @@ impl Control {
             *self.token.lock().unwrap() = w.token;
             self.max_message.store(w.max_message, Ordering::Relaxed);
             *self.client_id.lock().unwrap() = w.client_id;
+            *self.last_rx.lock().unwrap() = Instant::now();
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.up.store(true, Ordering::Release);
             self.emit(json!({"type": "rexa_reconnected", "resumed": w.resumed && !changed}));
             return Some(w.reader);
         }
         None
+    }
+}
+
+/// Runs beside a connection until it is closed or dropped: checks every `tick`, and at once
+/// after the machine wakes from sleep.
+fn watchdog(weak: std::sync::Weak<Control>, liveness: Liveness) {
+    let (mut mono, mut wall) = (Instant::now(), SystemTime::now());
+    loop {
+        std::thread::sleep(liveness.tick);
+        let Some(ctl) = weak.upgrade() else { return };
+        if ctl.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let woke = slept(mono.elapsed(), wall.elapsed().ok(), liveness.tick);
+        (mono, wall) = (Instant::now(), SystemTime::now());
+        ctl.check(woke);
     }
 }
 
@@ -307,6 +419,22 @@ fn flatten_event(ev: Value) -> Value {
         });
     }
     ev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_shows_as_a_wall_clock_jump() {
+        let tick = Duration::from_secs(2);
+        assert!(!slept(Duration::from_secs(2), Some(Duration::from_secs(2)), tick));
+        // Scheduling noise and small clock steps are not sleep.
+        assert!(!slept(Duration::from_secs(2), Some(Duration::from_millis(4500)), tick));
+        assert!(slept(Duration::from_secs(2), Some(Duration::from_secs(600)), tick));
+        // A wall clock set backwards is not sleep either.
+        assert!(!slept(Duration::from_secs(2), None, tick));
+    }
 }
 
 trait FetchAdd {

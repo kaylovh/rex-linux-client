@@ -67,6 +67,38 @@ fn reconnect_resumes_same_client() {
     assert!(ctl.call("server.version", json!({})).is_ok());
 }
 
+#[test]
+fn a_frozen_connection_is_noticed_and_replaced() {
+    use rex_proto::control::Liveness;
+    use rex_proto::transport::Endpoint;
+    let Some(srv) = TestServer::start() else { return };
+    // A bridge we can freeze, like ssh over a network that went away: it neither fails nor
+    // passes anything on.
+    let pidfile = std::env::temp_dir().join(format!("rexa-desktop-bridge-{}.pid", std::process::id()));
+    let cmd = format!(
+        "cmd:sh -c 'echo $$ > {}; exec rex --server {} __internal dial-stdio'",
+        pidfile.display(),
+        srv.address()
+    );
+    let ep = Endpoint::parse(&cmd).unwrap();
+    let fast = Liveness { tick: Duration::from_millis(200), idle: Duration::from_secs(1), probe: Duration::from_secs(1) };
+    let ctl = Control::connect_with(ep, "rexa-desktop-test", fast).unwrap();
+    let rx = ctl.events();
+    let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+    assert!(std::process::Command::new("kill").args(["-STOP", &pid]).status().unwrap().success());
+    next_event(&rx, "rexa_reconnecting", Duration::from_secs(6)).expect("a frozen connection was not noticed");
+    let _ = std::process::Command::new("kill").args(["-KILL", &pid]).status();
+    next_event(&rx, "rexa_reconnected", Duration::from_secs(10)).expect("no rexa_reconnected");
+    assert!(ctl.is_up());
+    assert!(ctl.call("server.version", json!({})).is_ok());
+    // Reconnect on demand, without waiting.
+    ctl.reconnect_now();
+    next_event(&rx, "rexa_reconnecting", Duration::from_secs(3)).expect("reconnect_now did not drop");
+    next_event(&rx, "rexa_reconnected", Duration::from_secs(5)).expect("reconnect_now did not reconnect");
+    ctl.close();
+    let _ = std::fs::remove_file(&pidfile);
+}
+
 /// A session with one terminal block, attached on `ctl`: (session id, block id).
 fn session_with_block(ctl: &Control) -> (String, String) {
     let created = ctl.call("session.create", json!({"initial_windows": [{"layout": {"block": {"flavor": "com.superlogical.terminal.shell"}}}]})).unwrap();

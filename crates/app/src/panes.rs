@@ -34,6 +34,9 @@ pub struct PaneEntry {
     pub status: PaneStatus,
     pub recovering: bool,
     pub tasks: Vec<Task<()>>,
+    /// Drops the live stream's connection so it resumes (after the control connection
+    /// came back from a drop it found).
+    pub kicker: Option<rexterm::rex::Kicker>,
 }
 
 /// block id -> its terminal view. The workspace starts and stops entries (it owns the tasks).

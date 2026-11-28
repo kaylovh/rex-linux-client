@@ -29,6 +29,76 @@ pub enum Effect {
     RefetchView(String),
     SessionsChanged,
     StatusChanged,
+    /// A block's title or foreground program changed: tab names may change.
+    CaptionChanged,
+}
+
+/// What a terminal block shows about itself, for naming its window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockCaption {
+    /// The title a program set (OSC 0/2); empty when none.
+    pub title: String,
+    /// The foreground program, as Rex suggests labelling it.
+    pub program: Option<String>,
+    /// Its working directory.
+    pub cwd: Option<String>,
+}
+
+impl BlockCaption {
+    /// The title if a program set one, else "program — dir" (with ~ for `home`).
+    pub fn text(&self, home: Option<&str>) -> Option<String> {
+        let title = self.title.trim();
+        if !title.is_empty() {
+            return Some(title.to_string());
+        }
+        let program = self.program.as_deref()?;
+        Some(match self.cwd.as_deref() {
+            Some(cwd) => format!("{program} — {}", tilde(cwd, home)),
+            None => program.to_string(),
+        })
+    }
+}
+
+fn tilde(path: &str, home: Option<&str>) -> String {
+    match home.filter(|h| h.len() > 1) {
+        Some(h) if path == h => "~".into(),
+        Some(h) if path.starts_with(h) && path[h.len()..].starts_with('/') => format!("~{}", &path[h.len()..]),
+        _ => path.to_string(),
+    }
+}
+
+/// How Rex suggests naming a process: script, else argv0, else name (paths cut to the file
+/// name, a login shell's leading '-' dropped).
+pub fn program_name(p: &Value) -> Option<String> {
+    let raw = p["script"].as_str().or(p["argv0"].as_str()).or(p["name"].as_str())?;
+    let base = raw.rsplit('/').next().unwrap_or(raw).trim_start_matches('-');
+    (!base.is_empty()).then(|| base.to_string())
+}
+
+/// Whether a window still has the label the server gave it ("Window " and the end of its
+/// id), or none: such a window is named after what runs in it.
+pub fn is_default_window_label(label: &str, window_id: &str) -> bool {
+    let label = label.trim();
+    if label.is_empty() {
+        return true;
+    }
+    let tail: String = window_id.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+    label == format!("Window {tail}")
+}
+
+/// The name a window's tab shows: the user's label; else what its focused block shows; else
+/// its place (1-based).
+pub fn window_name(window: &Value, index: usize, captions: &HashMap<String, BlockCaption>, home: Option<&str>) -> String {
+    let id = window["window_id"].as_str().unwrap_or("");
+    let label = window["label"].as_str().unwrap_or("");
+    if !is_default_window_label(label, id) {
+        return label.to_string();
+    }
+    window["focused_block_id"]
+        .as_str()
+        .and_then(|b| captions.get(b))
+        .and_then(|c| c.text(home))
+        .unwrap_or_else(|| format!("{}", index + 1))
 }
 
 #[derive(Default)]
@@ -40,6 +110,10 @@ pub struct SessionModel {
     announced: u64,
     /// block id -> (session id, record id -> status)
     status: HashMap<String, (String, HashMap<String, Status>)>,
+    /// block id -> its title and foreground program (the current session's blocks).
+    pub captions: HashMap<String, BlockCaption>,
+    /// The server user's home directory, for short paths in captions.
+    pub home: Option<String>,
 }
 
 impl Status {
@@ -118,6 +192,7 @@ impl SessionModel {
             "block_closed" => {
                 if let Some(bid) = p["block_id"].as_str() {
                     self.status.remove(bid);
+                    self.captions.remove(bid);
                 }
                 Effect::StatusChanged
             }
@@ -136,6 +211,14 @@ impl SessionModel {
                 self.set_status(sid, bid, id, state);
                 Effect::StatusChanged
             }
+            Some("title_changed") => {
+                self.captions.entry(bid.to_string()).or_default().title = body["title"].as_str().unwrap_or("").to_string();
+                Effect::CaptionChanged
+            }
+            Some("process_changed") => {
+                self.set_process(bid, body);
+                Effect::CaptionChanged
+            }
             Some("program_status_removed") => {
                 if let Some((_, records)) = self.status.get_mut(bid) {
                     for id in body["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -145,6 +228,17 @@ impl SessionModel {
                 Effect::StatusChanged
             }
             _ => Effect::Nothing,
+        }
+    }
+
+    /// Records a block's foreground program from a `process` reply or `process_changed`.
+    pub fn set_process(&mut self, block_id: &str, p: &Value) {
+        let c = self.captions.entry(block_id.to_string()).or_default();
+        let fg = if p["foreground"].is_object() { &p["foreground"] } else { &p["child"] };
+        c.program = program_name(fg);
+        c.cwd = fg["cwd"].as_str().map(str::to_string);
+        if let Some(h) = p["home"].as_str() {
+            self.home = Some(h.to_string());
         }
     }
 
@@ -268,6 +362,33 @@ mod tests {
         assert_eq!(m.session_status("s2"), Status::Idle);
         m.apply_event(&status_event("s1", "b1", None, "nonsense"));
         assert_eq!(m.block_status("b1"), Status::Idle);
+    }
+
+    #[test]
+    fn default_window_labels() {
+        let id = "window:01a22309-2871-7676-baf3-119da61e6676";
+        assert!(is_default_window_label("Window a61e6676", id));
+        assert!(is_default_window_label("", id));
+        assert!(!is_default_window_label("build", id));
+        assert!(!is_default_window_label("Window 12345678", id));
+    }
+
+    #[test]
+    fn window_names_follow_the_focused_block() {
+        let mut m = SessionModel::default();
+        let w = json!({"window_id": "window:x-aaaaaaaa", "label": "Window aaaaaaaa", "focused_block_id": "b1"});
+        assert_eq!(window_name(&w, 0, &m.captions, None), "1");
+        m.set_process("b1", &json!({"foreground": {"name": "zsh", "argv0": "-zsh", "cwd": "/home/me/src/app"}, "home": "/home/me"}));
+        assert_eq!(window_name(&w, 0, &m.captions, m.home.as_deref()), "zsh — ~/src/app");
+        assert_eq!(m.apply_event(&session_event("s1", "block_event", json!({"block_id": "b1", "name": "title_changed", "payload": {"title": "vim notes.md"}}))), Effect::CaptionChanged);
+        assert_eq!(window_name(&w, 0, &m.captions, None), "vim notes.md");
+        // A label the user gave wins.
+        let named = json!({"window_id": "window:x-aaaaaaaa", "label": "logs", "focused_block_id": "b1"});
+        assert_eq!(window_name(&named, 0, &m.captions, None), "logs");
+        // A cleared title falls back to the program.
+        m.apply_event(&session_event("s1", "block_event", json!({"block_id": "b1", "name": "title_changed", "payload": {"title": ""}})));
+        m.apply_event(&session_event("s1", "block_event", json!({"block_id": "b1", "name": "process_changed", "payload": {"foreground": {"name": "node", "script": "/usr/lib/node_modules/@x/claude/cli.js", "cwd": "/home/me"}}})));
+        assert_eq!(window_name(&w, 0, &m.captions, m.home.as_deref()), "cli.js — ~");
     }
 
     #[test]

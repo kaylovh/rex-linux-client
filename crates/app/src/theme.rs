@@ -45,6 +45,21 @@ pub struct AppTheme {
     pub terminal: TermColors,
 }
 
+/// The colored tiles behind the settings pages' icons: the same in every theme, as in the
+/// Rex app on the Mac, with a white glyph on them.
+pub mod tile {
+    use super::Rgb;
+    pub const GLYPH: Rgb = 0xffffff;
+    pub const SERVER: Rgb = 0xf2655a;
+    pub const GENERAL: Rgb = 0x8e8e93;
+    pub const HOSTS: Rgb = 0x8b5cf6;
+    pub const THEMES: Rgb = 0xf59e0b;
+    pub const TERMINAL: Rgb = 0x2f855a;
+    pub const SHORTCUTS: Rgb = 0x636366;
+    /// A machine in the Remote Hosts list.
+    pub const HOST: Rgb = 0x64748b;
+}
+
 /// The theme used when none is chosen or the chosen one is gone.
 pub const DEFAULT: &str = "One Dark";
 
