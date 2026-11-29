@@ -1,3 +1,5 @@
+//! Local change (rexa-desktop): `Dialog::top` is public.
+//!
 //! A modal window over the page, as shadcn's `Dialog`.
 
 use std::rc::Rc;
@@ -133,7 +135,7 @@ impl Dialog {
 
     /// Places the surface this far below the top edge of the window, in
     /// place of the vertical center.
-    pub(crate) fn top(mut self, offset: Pixels) -> Self {
+    pub fn top(mut self, offset: Pixels) -> Self {
         self.top = Some(offset);
         self
     }

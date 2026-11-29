@@ -167,22 +167,29 @@ pub fn group_header(icon: IconName, tint: u32, title: impl Into<SharedString>) -
 
 /// The parts of a shortcut as shown ("Ctrl-Shift-T" → Ctrl, Shift, T; "⌘⇧T" → ⌘, ⇧, T).
 pub fn shortcut_parts(text: &str) -> Vec<String> {
-    if text.contains('-') && text.len() > 1 {
-        let mut parts: Vec<String> = Vec::new();
-        let mut rest = text;
-        while let Some(i) = rest.find('-') {
-            if i == 0 {
-                break;
+    let mut parts = Vec::new();
+    for word in text.split_whitespace() {
+        if word.len() > 1 && word.contains('-') {
+            // "Ctrl-Shift-T", "Alt--": the last piece may itself be "-".
+            let mut rest = word;
+            while let Some(i) = rest.find('-') {
+                if i == 0 {
+                    break;
+                }
+                parts.push(rest[..i].to_string());
+                rest = &rest[i + 1..];
             }
-            parts.push(rest[..i].to_string());
-            rest = &rest[i + 1..];
+            if !rest.is_empty() {
+                parts.push(rest.to_string());
+            }
+        } else if word.is_ascii() {
+            parts.push(word.to_string());
+        } else {
+            // Mac symbols: one chip each ("⌘⇧T").
+            parts.extend(word.chars().map(|c| c.to_string()));
         }
-        parts.push(rest.to_string());
-        parts.retain(|p| !p.is_empty());
-        parts
-    } else {
-        text.chars().map(|c| c.to_string()).collect()
     }
+    parts
 }
 
 /// A shortcut as key chips.
@@ -228,6 +235,10 @@ mod tests {
         assert_eq!(shortcut_parts("Ctrl-Shift-T"), ["Ctrl", "Shift", "T"]);
         assert_eq!(shortcut_parts("Alt--"), ["Alt", "-"]);
         assert_eq!(shortcut_parts("⌘⇧T"), ["⌘", "⇧", "T"]);
-        assert_eq!(shortcut_parts("Ctrl-b %"), ["Ctrl", "b %"]);
+        assert_eq!(shortcut_parts("Ctrl-B %"), ["Ctrl", "B", "%"]);
+        assert_eq!(shortcut_parts("Enter"), ["Enter"]);
+        assert_eq!(shortcut_parts("Ctrl-Enter"), ["Ctrl", "Enter"]);
+        assert_eq!(shortcut_parts("⌘↩"), ["⌘", "↩"]);
+        assert_eq!(shortcut_parts("Ctrl-B ,"), ["Ctrl", "B", ","]);
     }
 }

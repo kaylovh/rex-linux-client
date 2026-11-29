@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_cn::{
-    Button, ButtonSize, CommandDialog, CommandEvent, CommandItem, CommandState, Dialog, Input,
+    Button, ButtonSize, CommandEvent, Command as CommandList, CommandItem, CommandState, Dialog, Input,
     Tab, Tabs, TabsEvent, TabsState,
 };
 use gpui_kit::base::input::{InputEvent, InputState};
@@ -30,7 +30,7 @@ use crate::hosts::{HostEntry, machines_with_hosts, parse_hosts, shown_by_default
 use crate::i18n::t;
 use crate::keys::{Action, Keymap};
 use crate::machines::{ConnState, MachineSpec, StartChoice, after_reconnect, start_choice, state_target, status_line};
-use crate::palette::{PaletteAction, PaletteEntry, PaletteSession, palette_entries, session_name};
+use crate::palette::{PaletteAction, PaletteContext, PaletteEntry, PaletteSession, Sub, palette_entries, session_name};
 use crate::file_panel::{FilePanel, PanelEvent};
 use crate::dock::{Docks, Frame, Layout, Panel, Rect, Side};
 use crate::preview::{PreviewEvent, PreviewPanel};
@@ -325,6 +325,9 @@ pub struct Workspace {
     /// The shortcuts in use.
     keymap: Keymap,
     palette_entries: Vec<PaletteEntry>,
+    /// The palette's submenu (None: the top level).
+    palette_level: Option<Sub>,
+    palette_query_empty: bool,
     tasks: Vec<Task<()>>,
 }
 
@@ -346,7 +349,7 @@ impl Workspace {
                 w.update(cx, |w, cx| w.on_keystroke(ev, window, cx));
             }
         });
-        let palette = cx.new(|cx| CommandState::new(t("Type a command or a session…", "输入命令或 session…"), window, cx));
+        let palette = cx.new(|cx| CommandState::new(t("Search commands, sessions, and tabs…", "搜索命令、session 和 tab…"), window, cx));
         let keymap = Keymap::from_settings(&init.settings.shortcuts).0;
         let files = cx.new(|cx| FilePanel::new(window, cx));
         let preview = cx.new(|_| PreviewPanel::new());
@@ -375,8 +378,16 @@ impl Workspace {
         });
         cx.subscribe_in(&files, window, Self::on_files_event).detach();
         cx.subscribe_in(&palette, window, |this, _, ev: &CommandEvent, window, cx| {
-            if let CommandEvent::Confirmed(key) = ev {
-                this.palette_chosen(key.to_string(), window, cx);
+            match ev {
+                CommandEvent::Confirmed(key) => this.palette_chosen(key.to_string(), window, cx),
+                CommandEvent::QueryChanged(q) => {
+                    let empty = q.trim().is_empty();
+                    if empty != this.palette_query_empty {
+                        this.palette_query_empty = empty;
+                        this.rebuild_palette(cx);
+                    }
+                }
+                _ => {}
             }
         })
         .detach();
@@ -434,6 +445,8 @@ impl Workspace {
             palette,
             keymap,
             palette_entries: Vec::new(),
+            palette_level: None,
+            palette_query_empty: true,
             tasks: Vec::new(),
         };
         cx.subscribe_in(&tabs, window, Self::on_tab_event).detach();
@@ -1483,6 +1496,10 @@ impl Workspace {
             }
             return;
         }
+        if matches!(self.modal, Modal::Palette) && self.palette_key(&ev.keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // A dialog, or the search field, takes every key: typing must not start commands.
         // With the search bar open but the terminal focused, keys work as usual.
         if !matches!(self.modal, Modal::None) && search_focused != Some(false) {
@@ -1550,6 +1567,16 @@ impl Workspace {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_level = None;
+        self.palette_query_empty = true;
+        self.palette.update(cx, |p, cx| p.set_query("", window, cx));
+        self.rebuild_palette(cx);
+        self.set_modal(Modal::Palette, cx);
+        cx.notify();
+    }
+
+    /// Fills the palette for its level and query.
+    fn rebuild_palette(&mut self, cx: &mut Context<Self>) {
         let mut sessions = Vec::new();
         let mut connected = Vec::new();
         for m in &self.machines {
@@ -1567,30 +1594,42 @@ impl Workspace {
                 });
             }
         }
-        let entries = palette_entries(&sessions, &connected, self.sid().is_some(), &self.keymap.prefix().display());
+        let tabs: Vec<String> = self.tabs.read(cx).tabs().iter().map(|t| t.label().to_string()).collect();
+        let themes: Vec<(String, bool)> = crate::theme::load_all(self.config.as_deref()).0.into_iter().map(|t| (t.name, t.dark)).collect();
+        let ctx = PaletteContext { sessions: &sessions, machines: &connected, tabs: &tabs, themes: &themes, has_session: self.sid().is_some(), keymap: &self.keymap };
+        let entries = palette_entries(&ctx, self.palette_level, self.palette_query_empty);
         let items: Vec<CommandItem> = entries
             .iter()
             .map(|e| {
-                let (label, hint) = (SharedString::from(e.label.clone()), e.hint.clone());
+                let (label, hint, icon, submenu) = (SharedString::from(e.label.clone()), e.hint.clone(), e.icon, e.submenu);
                 CommandItem::new(e.key.clone(), e.label.clone()).render(move |_, _, _| {
+                    let p = crate::style::palette();
                     div()
                         .flex()
                         .w_full()
-                        .justify_between()
-                        .child(label.clone())
-                        .children(hint.clone().map(|h| div().text_color(rgb(crate::theme::ui().muted)).child(h)))
+                        .h(px(28.))
+                        .items_center()
+                        .gap_2p5()
+                        .child(gpui_component::Icon::new(icon).size(px(15.)).text_color(rgb(p.muted)))
+                        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label.clone()))
+                        .children(hint.clone().map(|h| crate::style::kbd_chips(&h)))
+                        .when(submenu, |d| d.child(gpui_component::Icon::new(IconName::ChevronRight).size(px(14.)).text_color(rgb(p.muted))))
                 })
             })
             .collect();
         self.palette_entries = entries;
         self.palette.update(cx, |p, cx| p.set_entries(items, cx));
-        self.set_modal(Modal::Palette, cx);
-        let _ = window;
         cx.notify();
     }
 
     fn palette_chosen(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = self.palette_entries.iter().find(|e| e.key == key).map(|e| e.action.clone()) else { return };
+        if let PaletteAction::Enter(sub) = action {
+            self.palette_level = Some(sub);
+            self.palette_query_empty = true;
+            self.rebuild_palette(cx);
+            return;
+        }
         self.modal = Modal::None;
         // After the palette has closed and handed focus back.
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
@@ -1598,9 +1637,52 @@ impl Workspace {
                 PaletteAction::Run(cmd) => this.run(cmd, window, cx),
                 PaletteAction::Open { machine, session } => this.open(machine, session, window, cx),
                 PaletteAction::NewSession(machine) => this.new_session(machine, window, cx),
+                PaletteAction::Tab(i) => this.run(Command::Tab(i.min(255) as u8), window, cx),
+                PaletteAction::Theme(name) => {
+                    let mut s = this.settings.clone();
+                    s.theme = Some(name);
+                    if let Err(e) = this.apply_settings(s, window, cx) {
+                        this.banner = Some(e);
+                    }
+                    cx.notify();
+                }
+                PaletteAction::MovePanel(p, side) => {
+                    let was_open = this.docks.is_open(p);
+                    this.docks.move_to(p, side);
+                    if !was_open {
+                        this.panel_opened(p, window, cx);
+                    }
+                    this.save_state(window, cx);
+                    cx.notify();
+                }
+                PaletteAction::Enter(_) => {}
             });
         }));
         cx.notify();
+    }
+
+    /// Palette keys the list doesn't handle: Ctrl-Enter (Cmd-Enter) changes the highlighted
+    /// command's shortcut; Backspace or Left in an empty field goes back from a submenu.
+    fn palette_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        let main = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
+        if ks.key == "enter" && main && !m.alt && !m.shift {
+            let highlighted = self.palette.read(cx).highlighted();
+            let action = highlighted.and_then(|k| self.palette_entries.iter().find(|e| e.key == k.as_ref()).and_then(|e| e.action_id));
+            if let Some(a) = action {
+                self.modal = Modal::None;
+                self.open_settings_at(crate::settings_view::Page::Shortcuts, Some(crate::keys::Target::Action(a)), window, cx);
+            }
+            return true;
+        }
+        let plain = !(m.control || m.alt || m.shift || m.platform);
+        if plain && matches!(ks.key.as_str(), "backspace" | "left") && self.palette_level.is_some() && self.palette.read(cx).query(cx).is_empty() {
+            self.palette_level = None;
+            self.palette_query_empty = true;
+            self.rebuild_palette(cx);
+            return true;
+        }
+        false
     }
 
     fn open_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2574,10 +2656,55 @@ impl Workspace {
         let this = cx.weak_entity();
         match &self.modal {
             Modal::None | Modal::Search { .. } => None,
-            Modal::Palette => Some(
-                CommandDialog::new("palette", &self.palette)
+            Modal::Palette => Some({
+                let p = crate::style::palette();
+                let highlighted = self.palette.read(cx).highlighted();
+                let can_change = highlighted.is_some_and(|k| self.palette_entries.iter().any(|e| e.key == k.as_ref() && e.action_id.is_some()));
+                let (change_keys, run_keys) = if cfg!(target_os = "macos") { ("⌘↩", "↩") } else { ("Ctrl-Enter", "Enter") };
+                let crumb = self.palette_level.map(|sub| {
+                    div()
+                        .id("palette-back")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.palette_level = None;
+                            this.palette_query_empty = true;
+                            this.rebuild_palette(cx);
+                        }))
+                        .child(gpui_component::Icon::new(IconName::ChevronLeft).size(px(12.)))
+                        .child(sub.label())
+                });
+                let footer = div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_4()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(div().flex().items_center().gap_1p5().when(!can_change, |d| d.opacity(0.4)).child(t("Change shortcut", "修改快捷键")).child(crate::style::kbd_chips(change_keys)))
+                    .child(div().flex().items_center().gap_1p5().child(t("Run", "执行")).child(crate::style::kbd_chips(run_keys)));
+                let focus = self.palette.read(cx).focus_handle(cx);
+                Dialog::new("palette")
                     .open(true)
-                    .empty(t("Nothing matches.", "没有匹配项。"))
+                    .show_close_button(false)
+                    .top(px(80.))
+                    .w(px(640.))
+                    .p_0()
+                    .overflow_hidden()
+                    .track_focus(&focus)
+                    .children(crumb)
+                    .child(CommandList::new("palette-list", &self.palette).bordered(false).w_full().max_w_full().h(px(400.)).empty(t("Nothing matches.", "没有匹配项。")))
+                    .child(footer)
                     .on_open_change(move |open, window, cx| {
                         if !open {
                             let _ = this.update(cx, |this, cx| {
@@ -2589,8 +2716,8 @@ impl Workspace {
                             });
                         }
                     })
-                    .into_any_element(),
-            ),
+                    .into_any_element()
+            }),
             Modal::Settings { view, .. } => Some(
                 // A window-like sheet over a dimmed backdrop; a click outside closes it.
                 div()
