@@ -38,7 +38,7 @@ pub fn session_name(id: &str, label: &str) -> String {
     }
 }
 
-pub fn palette_entries(sessions: &[PaletteSession], machines: &[(&str, &str)], has_session: bool) -> Vec<PaletteEntry> {
+pub fn palette_entries(sessions: &[PaletteSession], machines: &[(&str, &str)], has_session: bool, prefix: &str) -> Vec<PaletteEntry> {
     use Command::*;
     let commands: [(Command, &str, &str, Option<&str>, bool); 16] = [
         (NewTab, "New tab", "新建 tab", Some("c"), true),
@@ -66,7 +66,7 @@ pub fn palette_entries(sessions: &[PaletteSession], machines: &[(&str, &str)], h
         out.push(PaletteEntry {
             key: format!("cmd:{cmd:?}"),
             label: t(en, zh).into(),
-            hint: key.map(|k| format!("Ctrl-b {k}")),
+            hint: key.map(|k| format!("{prefix} {k}")),
             action: PaletteAction::Run(cmd),
         });
     }
@@ -99,22 +99,24 @@ mod tests {
 
     #[test]
     fn commands_need_a_session() {
-        let e = palette_entries(&[], &[("local", "This computer")], false);
+        let e = palette_entries(&[], &[("local", "This computer")], false, "Ctrl-b");
         let has = |a: PaletteAction| e.iter().any(|x| x.action == a);
         assert!(!has(PaletteAction::Run(Command::SplitRight)));
         assert!(!has(PaletteAction::Run(Command::ClosePane)));
         assert!(has(PaletteAction::Run(Command::Settings)));
         assert!(has(PaletteAction::Run(Command::ServerInfo)));
         assert!(has(PaletteAction::NewSession("local".into())));
-        let e = palette_entries(&[], &[("local", "This computer")], true);
+        let e = palette_entries(&[], &[("local", "This computer")], true, "Ctrl-b");
         assert!(e.iter().any(|x| x.action == PaletteAction::Run(Command::SplitRight) && x.hint.as_deref() == Some("Ctrl-b %")));
         assert!(e.iter().any(|x| x.action == PaletteAction::Run(Command::Search) && x.hint.as_deref() == Some("Ctrl-b /")));
+        let e = palette_entries(&[], &[("local", "This computer")], true, "Ctrl-A");
+        assert!(e.iter().any(|x| x.action == PaletteAction::Run(Command::SplitRight) && x.hint.as_deref() == Some("Ctrl-A %")));
     }
 
     #[test]
     fn lists_other_sessions() {
         let s = [sess("local", "This computer", "s1", "work", true), sess("local", "This computer", "s2", "", false), sess("m:dev", "dev", "s3", "api", false)];
-        let e = palette_entries(&s, &[("local", "This computer"), ("m:dev", "dev")], true);
+        let e = palette_entries(&s, &[("local", "This computer"), ("m:dev", "dev")], true, "Ctrl-b");
         let opens: Vec<&PaletteEntry> = e.iter().filter(|x| matches!(x.action, PaletteAction::Open { .. })).collect();
         assert_eq!(opens.len(), 2);
         assert!(opens.iter().any(|x| x.action == PaletteAction::Open { machine: "m:dev".into(), session: "s3".into() } && x.label.contains("dev") && x.label.contains("api")));
@@ -126,7 +128,7 @@ mod tests {
     #[test]
     fn keys_are_unique() {
         let s = [sess("local", "L", "s1", "a", true), sess("m:x", "x", "s1", "a", false)];
-        let e = palette_entries(&s, &[("local", "L"), ("m:x", "x")], true);
+        let e = palette_entries(&s, &[("local", "L"), ("m:x", "x")], true, "Ctrl-b");
         let mut keys: Vec<&str> = e.iter().map(|x| x.key.as_str()).collect();
         let n = keys.len();
         keys.sort();

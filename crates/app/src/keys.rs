@@ -426,6 +426,16 @@ impl Keymap {
     }
 }
 
+/// The prefix as a key press, to send to the program (the prefix pressed twice).
+pub fn prefix_key_input(sc: &Shortcut) -> rexterm::terminal::input::KeyInput {
+    let mut m = rexterm::terminal::input::Modifiers::default();
+    m.control = sc.ctrl;
+    m.shift = sc.shift;
+    m.alt = sc.alt;
+    m.super_key = sc.cmd;
+    rexterm::terminal::input::KeyInput::new(sc.key.as_str()).with_modifiers(m)
+}
+
 /// Save in an editor: Ctrl-S (Cmd-S on macOS). Only while an editor has the keyboard; in a
 /// terminal Ctrl-S belongs to the program.
 pub fn is_save(ks: &Keystroke) -> bool {
@@ -558,6 +568,20 @@ mod tests {
         assert!(km.prefix().matches(&ks("ctrl-a")));
         assert!(!km.prefix().matches(&ks("ctrl-b")));
         assert_eq!(km.user_of(&Shortcut::parse("ctrl-a").unwrap()), Some(Target::Prefix));
+    }
+
+    #[test]
+    fn send_prefix_uses_configured_key() {
+        use rexterm::rex::keys::to_rex_key;
+        use rexterm::terminal::input::KeyInput;
+        let mut m = rexterm::terminal::input::Modifiers::default();
+        m.control = true;
+        let ctrl_a = to_rex_key(&KeyInput::new("a").with_modifiers(m));
+        let ctrl_b = to_rex_key(&KeyInput::new("b").with_modifiers(m));
+        let sent = to_rex_key(&prefix_key_input(&Shortcut::parse("ctrl-a").unwrap()));
+        assert!(sent.is_some());
+        assert_eq!(sent, ctrl_a);
+        assert_ne!(sent, ctrl_b);
     }
 
     #[test]

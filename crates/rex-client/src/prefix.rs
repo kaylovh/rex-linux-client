@@ -47,7 +47,7 @@ pub enum Command {
 pub fn prefix_command(key: &str, shift: bool, ctrl: bool) -> Option<Command> {
     use Command::*;
     if ctrl {
-        return (key == "b").then_some(SendPrefix);
+        return None;
     }
     // A shifted key may arrive as its symbol or as shift + the base key.
     let key = match (shift, key) {
@@ -121,7 +121,8 @@ mod tests {
         assert_eq!(k("d"), Some(Quit));
         assert_eq!(prefix_command("n", true, false), Some(NewSession));
         assert_eq!(prefix_command("N", false, false), Some(NewSession));
-        assert_eq!(prefix_command("b", false, true), Some(SendPrefix));
+        // Pressing the prefix again is the caller's to notice (the prefix key is configurable).
+        assert_eq!(prefix_command("b", false, true), None);
         assert_eq!(k(":"), Some(Palette));
         assert_eq!(k("/"), Some(Search));
         assert_eq!(k("S"), Some(ServerInfo));

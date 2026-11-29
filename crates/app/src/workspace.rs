@@ -21,7 +21,7 @@ use rex_client::model::{Effect, SessionInfo, SessionModel, Status};
 use rex_client::prefix::{Command, Dir, prefix_command};
 use rex_proto::control::Control;
 use rexterm::rex::{BlockRef, RexEvent, RexSource, attach, is_transient, keys::to_rex_key, recover};
-use rexterm::terminal::input::{KeyInput, Modifiers};
+use rexterm::terminal::input::KeyInput;
 use rexterm::terminal::{Terminal, TerminalState};
 use serde_json::{Value, json};
 
@@ -110,6 +110,14 @@ fn initial_status(control: &Control, sessions: &[SessionInfo]) -> Vec<(String, S
         }
     }
     out
+}
+
+/// The empty-sidebar hint, with the keys as set.
+fn no_sessions_text(km: &Keymap) -> String {
+    match km.hint(Action::NewSession) {
+        Some(h) => format!("{} {h} {}", t("No sessions. Press", "没有 session。按"), t("for a new one.", "新建。")),
+        None => format!("{} {} N {}", t("No sessions. Press", "没有 session。按"), km.prefix().display(), t("for a new one.", "新建。")),
+    }
 }
 
 fn status_badge(s: Status) -> Option<&'static str> {
@@ -593,7 +601,7 @@ impl Workspace {
                     let sessions = self.machine(key).map(|m| m.model.sessions.clone()).unwrap_or_default();
                     match after_reconnect(&sessions, previous.as_deref()) {
                         Some(id) => self.open_session(id, window, cx),
-                        None => self.banner = Some(t("No sessions. Press Ctrl-b N for a new one.", "没有 session。按 Ctrl-b N 新建。").into()),
+                        None => self.banner = Some(no_sessions_text(&self.keymap)),
                     }
                 } else {
                     self.maybe_start(key, window, cx);
@@ -1283,7 +1291,7 @@ impl Workspace {
                                 self.save_state(window, cx);
                             }
                             None => {
-                                self.banner = Some(t("No sessions. Press Ctrl-b N for a new one.", "没有 session。按 Ctrl-b N 新建。").into());
+                                self.banner = Some(no_sessions_text(&self.keymap));
                             }
                         }
                     }
@@ -1414,9 +1422,7 @@ impl Workspace {
             }
             Command::SendPrefix => {
                 if let Some(b) = focused {
-                    let mut m = Modifiers::default();
-                    m.control = true;
-                    if let Some(key) = to_rex_key(&KeyInput::new("b").with_modifiers(m)) {
+                    if let Some(key) = to_rex_key(&crate::keys::prefix_key_input(self.keymap.prefix())) {
                         self.send("client.key", json!({"session_id": sid, "block_id": b, "key": key}));
                     }
                 }
@@ -1496,14 +1502,16 @@ impl Workspace {
         let ks = &ev.keystroke;
         if self.prefix {
             self.prefix = false;
-            if let Some(cmd) = prefix_command(&ks.key, ks.modifiers.shift, ks.modifiers.control) {
+            // The prefix twice sends it to the program.
+            let cmd = if self.keymap.prefix().matches(ks) { Some(Command::SendPrefix) } else { prefix_command(&ks.key, ks.modifiers.shift, ks.modifiers.control) };
+            if let Some(cmd) = cmd {
                 self.run(cmd, window, cx);
             }
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        if ks.modifiers.control && !ks.modifiers.shift && !ks.modifiers.alt && !ks.modifiers.platform && ks.key == "b" {
+        if self.keymap.prefix().matches(ks) {
             self.prefix = true;
             cx.stop_propagation();
             cx.notify();
@@ -1565,7 +1573,7 @@ impl Workspace {
                 });
             }
         }
-        let entries = palette_entries(&sessions, &connected, self.sid().is_some());
+        let entries = palette_entries(&sessions, &connected, self.sid().is_some(), &self.keymap.prefix().display());
         let items: Vec<CommandItem> = entries
             .iter()
             .map(|e| {
@@ -3583,7 +3591,8 @@ impl Render for Workspace {
         )
         .absolute()
         .size_full();
-        let prefix = self.prefix.then(|| t("Ctrl-b … (press a key: c new tab, % split, z zoom, : palette)", "Ctrl-b …(再按一个键:c 新 tab、% 分屏、z 放大、: 命令面板)"));
+        let prefix_text = format!("{} {}", self.keymap.prefix().display(), t("… (press a key: c new tab, % split, z zoom, : palette)", "…(再按一个键:c 新 tab、% 分屏、z 放大、: 命令面板)"));
+        let prefix = self.prefix.then_some(prefix_text.as_str());
         let conn = self.shown_machine().and_then(|m| m.conn.status(m.unresponsive).map(|s| format!("{}: {s}", m.spec.name)));
         let status = status_line(prefix, self.banner.as_deref(), conn.as_deref(), &self.notices);
         let ui = crate::theme::ui();
