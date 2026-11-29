@@ -426,6 +426,81 @@ impl Keymap {
     }
 }
 
+/// Why a recorded key can't be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A shortcut needs Ctrl, Alt or Cmd (Shift alone types a letter).
+    NeedsModifier,
+    /// The prefix is pressed in the terminal, so it needs Ctrl or Alt.
+    PrefixNeedsCtrlOrAlt,
+    /// Only a modifier was pressed.
+    ModifierOnly,
+}
+
+impl Refusal {
+    pub fn text(self) -> &'static str {
+        match self {
+            Refusal::NeedsModifier => t("Use Ctrl, Alt or Cmd with the key.", "请配合 Ctrl、Alt 或 Cmd 使用。"),
+            Refusal::PrefixNeedsCtrlOrAlt => t("The prefix needs Ctrl or Alt.", "前缀键需要 Ctrl 或 Alt。"),
+            Refusal::ModifierOnly => t("Press a key with the modifiers.", "请在按住修饰键的同时按一个键。"),
+        }
+    }
+}
+
+/// The shortcut a key press records for `t`, or why it can't be one.
+pub fn accept(t: Target, ks: &Keystroke) -> Result<Shortcut, Refusal> {
+    if matches!(ks.key.as_str(), "shift" | "control" | "ctrl" | "alt" | "platform" | "super" | "cmd" | "function" | "fn" | "capslock") {
+        return Err(Refusal::ModifierOnly);
+    }
+    let sc = Shortcut::from_keystroke(ks);
+    match t {
+        Target::Prefix if !(sc.ctrl || sc.alt) || sc.cmd => Err(Refusal::PrefixNeedsCtrlOrAlt),
+        Target::Action(_) if !(sc.ctrl || sc.alt || sc.cmd) => Err(Refusal::NeedsModifier),
+        _ => Ok(sc),
+    }
+}
+
+/// Whether programs in the terminal commonly need this key (so taking it hides it from them).
+pub fn warns_terminal(sc: &Shortcut) -> bool {
+    (sc.ctrl || sc.alt) && !sc.shift && !sc.cmd
+}
+
+impl ShortcutSettings {
+    /// Binds `t` to `sc` (None: unbound). The default is stored as no entry at all.
+    pub fn set(&mut self, t: Target, sc: Option<&Shortcut>) {
+        match t {
+            Target::Prefix => {
+                // The prefix can't be unbound.
+                if let Some(sc) = sc {
+                    self.prefix = (*sc != default_prefix()).then(|| sc.to_config());
+                }
+            }
+            Target::Action(a) => {
+                if sc.cloned() == default_shortcut(a) {
+                    self.bindings.remove(a.id());
+                } else {
+                    self.bindings.insert(a.id().to_string(), sc.map(Shortcut::to_config).unwrap_or_default());
+                }
+            }
+        }
+    }
+
+    pub fn reset(&mut self, t: Target) {
+        match t {
+            Target::Prefix => self.prefix = None,
+            Target::Action(a) => {
+                self.bindings.remove(a.id());
+            }
+        }
+    }
+
+    /// Every known shortcut back to its default; entries this version doesn't know stay.
+    pub fn reset_all(&mut self) {
+        self.prefix = None;
+        self.bindings.retain(|id, _| Action::from_id(id).is_none());
+    }
+}
+
 /// The prefix as a key press, to send to the program (the prefix pressed twice).
 pub fn prefix_key_input(sc: &Shortcut) -> rexterm::terminal::input::KeyInput {
     let mut m = rexterm::terminal::input::Modifiers::default();
@@ -582,6 +657,73 @@ mod tests {
         assert!(sent.is_some());
         assert_eq!(sent, ctrl_a);
         assert_ne!(sent, ctrl_b);
+    }
+
+    #[test]
+    fn accept_rules() {
+        let a = |s: &str| accept(Target::Action(Action::NewTab), &ks(s));
+        assert_eq!(a("t"), Err(Refusal::NeedsModifier));
+        assert_eq!(a("shift-t"), Err(Refusal::NeedsModifier));
+        assert_eq!(a("ctrl-shift-t"), Ok(Shortcut::parse("ctrl-shift-t").unwrap()));
+        assert_eq!(a("shift"), Err(Refusal::ModifierOnly));
+        let p = |s: &str| accept(Target::Prefix, &ks(s));
+        assert_eq!(p("shift-a"), Err(Refusal::PrefixNeedsCtrlOrAlt));
+        assert_eq!(p("cmd-a"), Err(Refusal::PrefixNeedsCtrlOrAlt));
+        assert_eq!(p("alt-a"), Ok(Shortcut::parse("alt-a").unwrap()));
+    }
+
+    #[test]
+    fn terminal_warning() {
+        let w = |s: &str| warns_terminal(&Shortcut::parse(s).unwrap());
+        assert!(w("ctrl-a"));
+        assert!(w("alt-x"));
+        assert!(!w("ctrl-shift-a"));
+        assert!(!w("cmd-k"));
+    }
+
+    #[test]
+    fn set_default_removes_entry() {
+        let mut s = settings(None, &[("new_tab", "ctrl-alt-t")]);
+        s.set(Target::Action(Action::NewTab), default_shortcut(Action::NewTab).as_ref());
+        assert!(!s.bindings.contains_key("new_tab"));
+        s.set(Target::Action(Action::Zoom), None);
+        assert_eq!(s.bindings.get("zoom").map(String::as_str), Some(""));
+        s.set(Target::Prefix, Shortcut::parse("ctrl-a").as_ref());
+        assert_eq!(s.prefix.as_deref(), Some("ctrl-a"));
+        s.set(Target::Prefix, Some(&default_prefix()));
+        assert_eq!(s.prefix, None);
+        s.reset(Target::Action(Action::Zoom));
+        assert!(s.bindings.is_empty());
+    }
+
+    #[test]
+    fn reset_all_keeps_unknown() {
+        let mut s = settings(Some("ctrl-a"), &[("no_such", "ctrl-q"), ("zoom", "")]);
+        s.reset_all();
+        assert_eq!(s.prefix, None);
+        assert_eq!(s.bindings.len(), 1);
+        assert!(s.bindings.contains_key("no_such"));
+    }
+
+    #[test]
+    fn replace_moves_binding() {
+        let mut s = ShortcutSettings::default();
+        let sc = Shortcut::parse("ctrl-shift-t").unwrap();
+        let (km, _) = Keymap::from_settings(&s);
+        let Some(Target::Action(other)) = km.user_of(&sc) else { panic!("ctrl-shift-t should be taken") };
+        assert_eq!(other, Action::NewTab);
+        s.set(Target::Action(other), None);
+        s.set(Target::Action(Action::Search), Some(&sc));
+        let (km, notes) = Keymap::from_settings(&s);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(km.get(Target::Action(Action::NewTab)), None);
+        assert_eq!(km.lookup(&ks("ctrl-shift-t")), Some(Action::Search));
+    }
+
+    #[test]
+    fn prefix_conflicts_with_action() {
+        let km = Keymap::defaults();
+        assert_eq!(km.user_of(&Shortcut::parse("ctrl-b").unwrap()), Some(Target::Prefix));
     }
 
     #[test]

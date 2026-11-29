@@ -2403,6 +2403,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens the settings at `page`, recording a new shortcut for `record` if given.
+    fn open_settings_at(&mut self, page: crate::settings_view::Page, record: Option<crate::keys::Target>, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.modal, Modal::Settings { .. }) {
+            self.open_settings(window, cx);
+        }
+        if let Modal::Settings { view, .. } = &self.modal {
+            view.update(cx, |v, cx| {
+                v.go(page, cx);
+                if let Some(target) = record {
+                    v.record(target, window, cx);
+                }
+            });
+        }
+    }
+
     /// Asks a machine's server about itself for the settings' Server page.
     fn load_settings_server(&mut self, view: Entity<SettingsView>, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(control) = self.machine(&key).filter(|m| m.conn == ConnState::Connected).and_then(|m| m.control.clone()) else {

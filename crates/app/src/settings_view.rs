@@ -14,7 +14,8 @@ use gpui_kit::{
 use rexterm::terminal::{TerminalAppearance, TerminalConfig};
 use serde_json::Value;
 
-use crate::config::{FontSettings, Language, MachineConfig, Settings, ShownHosts};
+use crate::config::{FontSettings, Language, MachineConfig, Settings, ShortcutSettings, ShownHosts};
+use crate::keys::{Action, Group, Keymap, Shortcut, Target, accept, default_prefix, default_shortcut, warns_terminal};
 use crate::hosts::{shown_for, toggle_shown};
 use crate::i18n::t;
 use crate::machines::validate_machine;
@@ -255,6 +256,15 @@ pub struct SettingsView {
     server: Option<String>,
     server_info: ServerInfo,
     server_message: Option<String>,
+    shortcuts: ShortcutSettings,
+    /// Waiting for the key of a new shortcut.
+    recording: Option<Target>,
+    /// Why the last key pressed while recording can't be used.
+    record_note: Option<String>,
+    /// A recorded shortcut another one already has: (for, the shortcut, its user).
+    conflict: Option<(Target, Shortcut, Target)>,
+    /// Just bound to a key terminal programs use.
+    warned: Option<Target>,
     _subs: Vec<Subscription>,
 }
 
@@ -332,6 +342,11 @@ impl SettingsView {
             server,
             server_info: ServerInfo::Loading,
             server_message: None,
+            shortcuts: settings.shortcuts.clone(),
+            recording: None,
+            record_note: None,
+            conflict: None,
+            warned: None,
             _subs: subs,
         }
     }
@@ -371,7 +386,7 @@ impl SettingsView {
         self.search.read(cx).value().to_string()
     }
 
-    fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         if page != self.page {
             self.back.push(self.page);
             self.forward.clear();
@@ -444,6 +459,7 @@ impl SettingsView {
             download_dir: self.download_value(cx),
             theme: self.theme.clone(),
             icon: Some(self.icon.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()),
+            shortcuts: self.shortcuts.clone(),
             ..self.base.clone()
         })
     }
@@ -954,60 +970,233 @@ impl SettingsView {
             .child(note(t("Changes apply when you press Enter or leave the field.", "按 Enter 或离开输入框后生效。")))
     }
 
-    fn render_shortcuts(&self) -> Div {
-        let main = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl-Shift-" };
-        let gui: Vec<(&str, String)> = vec![
-            (t("New tab", "新建 tab"), format!("{main}T")),
-            (t("Close pane", "关闭窗格"), format!("{main}W")),
-            (t("Split right", "向右分屏"), format!("{main}D")),
-            (t("Split down", "向下分屏"), format!("{main}E")),
-            (t("Zoom pane", "放大窗格"), format!("{main}Enter")),
-            (t("Next / previous tab", "下一个 / 上一个 tab"), "Ctrl-PageDown / Ctrl-PageUp".into()),
-            (t("Move focus", "移动焦点"), "Alt-←↑↓→".into()),
-            (t("Sidebar", "侧栏"), format!("{main}B")),
-            (t("Files", "文件面板"), format!("{main}O")),
-            (t("Command palette", "命令面板"), format!("{main}P")),
-            (t("Search scrollback", "搜索回滚内容"), format!("{main}F")),
-            (t("Settings", "设置"), format!("{main},")),
-        ];
-        let prefix: Vec<(&str, &str)> = vec![
-            (t("New tab", "新建 tab"), "c"),
-            (t("Next / previous tab", "下一个 / 上一个 tab"), "n / p"),
-            (t("Go to tab 1–9", "切到第 1–9 个 tab"), "1 … 9"),
-            (t("Split right / down", "向右 / 向下分屏"), "% / \""),
-            (t("Move focus / next pane", "移动焦点 / 下一个窗格"), "←↑↓→ / o"),
-            (t("Zoom pane", "放大窗格"), "z"),
-            (t("Close pane", "关闭窗格"), "x"),
-            (t("Rename tab", "重命名 tab"), ","),
-            (t("Previous / next session", "上一个 / 下一个 session"), "( / )"),
-            (t("New session / rename session", "新建 / 重命名 session"), "N / $"),
-            (t("Command palette / search", "命令面板 / 搜索"), ": / /"),
-            (t("Server info", "服务器信息"), "S"),
-            (t("Files / sidebar", "文件面板 / 侧栏"), "e / s"),
-            (t("Quit", "退出"), "d"),
-            (t("Send Ctrl-b to the program", "把 Ctrl-b 发给程序"), "Ctrl-b"),
-        ];
-        let mut a = card();
-        for (i, (label, keys)) in gui.iter().enumerate() {
-            if i > 0 {
-                a = a.child(divider());
-            }
-            a = a.child(row(label.to_string(), None, kbd(keys)));
+    /// The shortcuts as they are now.
+    fn keymap(&self) -> Keymap {
+        Keymap::from_settings(&self.shortcuts).0
+    }
+
+    /// Starts recording a new shortcut for `target` (from "Change…" or the palette).
+    pub fn record(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Shortcuts {
+            self.go(Page::Shortcuts, cx);
         }
+        self.recording = Some(target);
+        self.record_note = None;
+        self.conflict = None;
+        self.warned = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// A key pressed while recording.
+    fn record_key(&mut self, target: Target, ks: &gpui_kit::Keystroke, cx: &mut Context<Self>) {
+        let plain = !(ks.modifiers.control || ks.modifiers.alt || ks.modifiers.shift || ks.modifiers.platform);
+        if plain && ks.key == "escape" {
+            self.recording = None;
+        } else if plain && ks.key == "backspace" {
+            match target {
+                Target::Prefix => self.record_note = Some(t("The prefix key can't be removed.", "前缀键不能清除。").into()),
+                Target::Action(_) => {
+                    self.recording = None;
+                    self.shortcuts.set(target, None);
+                    self.commit(cx);
+                }
+            }
+        } else {
+            match accept(target, ks) {
+                Err(r) => self.record_note = Some(r.text().into()),
+                Ok(sc) => {
+                    self.recording = None;
+                    match self.keymap().user_of(&sc) {
+                        Some(other) if other != target => self.conflict = Some((target, sc, other)),
+                        _ => self.bind(target, sc, cx),
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn bind(&mut self, target: Target, sc: Shortcut, cx: &mut Context<Self>) {
+        self.warned = warns_terminal(&sc).then_some(target);
+        self.shortcuts.set(target, Some(&sc));
+        self.commit(cx);
+    }
+
+    /// "Replace": the other one loses the shortcut, `target` gets it.
+    fn replace(&mut self, cx: &mut Context<Self>) {
+        let Some((target, sc, other)) = self.conflict.take() else { return };
+        if other == Target::Prefix {
+            return;
+        }
+        self.shortcuts.set(other, None);
+        self.bind(target, sc, cx);
+    }
+
+    fn target_label(target: Target) -> String {
+        match target {
+            Target::Prefix => t("Prefix key", "前缀键").into(),
+            Target::Action(a) => a.label(),
+        }
+    }
+
+    fn target_id(target: Target) -> String {
+        match target {
+            Target::Prefix => "prefix".into(),
+            Target::Action(a) => a.id().into(),
+        }
+    }
+
+    /// One row of the shortcuts page, with what goes under it (a conflict, a warning, a refusal).
+    fn shortcut_row(&self, target: Target, km: &Keymap, cx: &mut Context<Self>) -> Div {
+        let p = palette();
+        let id = Self::target_id(target);
+        let current = km.get(target).cloned();
+        let default = match target {
+            Target::Prefix => Some(default_prefix()),
+            Target::Action(a) => default_shortcut(a),
+        };
+        let right = if self.recording == Some(target) {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().px_2().py_0p5().rounded_md().border_1().border_color(rgb(p.accent)).text_xs().text_color(rgb(p.accent)).child(t(
+                    "Press a shortcut… Esc cancels, Backspace clears",
+                    "请按下快捷键… Esc 取消,Backspace 清除",
+                )))
+        } else {
+            let chips = match &current {
+                Some(sc) => kbd_chips(&sc.display()),
+                None => div().text_sm().text_color(rgb(p.muted)).child("—"),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(chips)
+                .when(current != default, |d| {
+                    d.child(
+                        Button::new(SharedString::from(format!("sc-reset-{id}")))
+                            .ghost()
+                            .size(ButtonSize::Xs)
+                            .icon(IconName::RefreshCw)
+                            .tooltip(t("Back to the default", "恢复默认"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.shortcuts.reset(target);
+                                this.conflict = None;
+                                this.warned = None;
+                                this.commit(cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new(SharedString::from(format!("sc-change-{id}")))
+                        .ghost()
+                        .size(ButtonSize::Xs)
+                        .label(t("Change…", "修改…"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.record(target, window, cx))),
+                )
+        };
+        let mut col = div().flex().flex_col().child(row(Self::target_label(target), None, right));
+        let line = |color: u32, text: String| div().px_4().pb_2().text_xs().text_color(rgb(color)).child(text);
+        if self.recording == Some(target)
+            && let Some(n) = &self.record_note
+        {
+            col = col.child(line(p.warning, n.clone()));
+        }
+        if let Some((tg, sc, other)) = &self.conflict
+            && *tg == target
+        {
+            let other = *other;
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(p.warning))
+                    .child(format!("{} {} {}", sc.display(), t("is used by", "已被以下操作使用:"), Self::target_label(other)))
+                    .when(other != Target::Prefix, |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!("sc-replace-{id}")))
+                                .ghost()
+                                .size(ButtonSize::Xs)
+                                .label(t("Replace", "替换"))
+                                .on_click(cx.listener(|this, _, _, cx| this.replace(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("sc-cancel-{id}")))
+                            .ghost()
+                            .size(ButtonSize::Xs)
+                            .label(t("Cancel", "取消"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.conflict = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if self.warned == Some(target) {
+            col = col.child(line(p.warning, t("Programs in the terminal won't receive this key", "终端里的程序将收不到这个按键").into()));
+        }
+        col
+    }
+
+    fn render_shortcuts(&self, cx: &mut Context<Self>) -> Div {
+        let km = self.keymap();
+        let prefix_name = km.prefix().display();
+        let mut out = div().flex().flex_col().child(section(t("Prefix", "前缀")).pt_0()).child(card().child(self.shortcut_row(Target::Prefix, &km, cx)));
+        for g in Group::ALL {
+            let mut c = card();
+            for (i, a) in Action::ALL.iter().filter(|a| a.group() == *g).enumerate() {
+                if i > 0 {
+                    c = c.child(divider());
+                }
+                c = c.child(self.shortcut_row(Target::Action(*a), &km, cx));
+            }
+            out = out.child(section(g.label())).child(c);
+        }
+        out = out.child(
+            div().pt_4().flex().child(
+                Button::new("sc-reset-all").label(t("Restore defaults", "全部恢复默认")).on_click(cx.listener(|this, _, _, cx| {
+                    this.shortcuts.reset_all();
+                    this.conflict = None;
+                    this.warned = None;
+                    this.recording = None;
+                    this.commit(cx);
+                })),
+            ),
+        );
+        let send = format!("{} {prefix_name} {}", t("Send", "把"), t("to the program", "发给程序"));
+        let prefix: Vec<(String, String)> = vec![
+            (t("New tab", "新建 tab").into(), "c".into()),
+            (t("Next / previous tab", "下一个 / 上一个 tab").into(), "n / p".into()),
+            (t("Go to tab 1–9", "切到第 1–9 个 tab").into(), "1 … 9".into()),
+            (t("Split right / down", "向右 / 向下分屏").into(), "% / \"".into()),
+            (t("Move focus / next pane", "移动焦点 / 下一个窗格").into(), "←↑↓→ / o".into()),
+            (t("Zoom pane", "放大窗格").into(), "z".into()),
+            (t("Close pane", "关闭窗格").into(), "x".into()),
+            (t("Rename tab", "重命名 tab").into(), ",".into()),
+            (t("Previous / next session", "上一个 / 下一个 session").into(), "( / )".into()),
+            (t("New session / rename session", "新建 / 重命名 session").into(), "N / $".into()),
+            (t("Command palette / search", "命令面板 / 搜索").into(), ": / /".into()),
+            (t("Server info", "服务器信息").into(), "S".into()),
+            (t("Files / sidebar", "文件面板 / 侧栏").into(), "e / s".into()),
+            (t("Quit", "退出").into(), "d".into()),
+            (send, prefix_name.clone()),
+        ];
         let mut b = card();
-        for (i, (label, keys)) in prefix.iter().enumerate() {
+        for (i, (label, keys)) in prefix.into_iter().enumerate() {
             if i > 0 {
                 b = b.child(divider());
             }
-            b = b.child(row(label.to_string(), None, kbd(keys)));
+            b = b.child(row(label, None, kbd(&keys)));
         }
-        div()
-            .flex()
-            .flex_col()
-            .child(section(t("Window", "窗口")).pt_0())
-            .child(a)
-            .child(section(t("After Ctrl-b", "先按 Ctrl-b,再按")))
-            .child(b)
+        out.child(section(format!("{} {prefix_name}{}", t("After", "先按"), t("", ",再按")))).child(b)
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> Div {
@@ -1046,7 +1235,7 @@ impl Render for SettingsView {
             Page::Hosts => self.render_hosts(cx),
             Page::Themes => self.render_themes(cx),
             Page::Terminal => self.render_terminal(),
-            Page::Shortcuts => self.render_shortcuts(),
+            Page::Shortcuts => self.render_shortcuts(cx),
         };
         let error = self.error.clone().map(|e| {
             div()
@@ -1066,6 +1255,13 @@ impl Render for SettingsView {
             .flex()
             .bg(rgb(p.sheet))
             .text_color(rgb(p.text))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                // While recording, every key is the new shortcut's.
+                if let Some(target) = this.recording {
+                    cx.stop_propagation();
+                    this.record_key(target, &ev.keystroke, cx);
+                }
+            }))
             .on_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
