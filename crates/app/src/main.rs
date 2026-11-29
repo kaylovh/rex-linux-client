@@ -94,6 +94,7 @@ fn main() {
             notices.push(format!("{} {e}", t("The app icon can't be used:", "程序图标无法使用:")));
         }
     }
+    notices.extend(keys::Keymap::from_settings(&settings.shortcuts).1);
     let (themes, theme_errors) = theme::load_all(dir.as_deref());
     for e in &theme_errors {
         notices.push(format!("{} {e}", t("A theme file can't be used:", "主题文件无法使用:")));

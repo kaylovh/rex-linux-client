@@ -54,6 +54,20 @@ pub struct Settings {
     pub theme: Option<String>,
     /// A PNG or SVG for the app icon; None: rexa's.
     pub icon: Option<String>,
+    /// Shortcuts that differ from the built-in ones.
+    pub shortcuts: ShortcutSettings,
+}
+
+/// The `shortcuts` block, kept as written so entries this version doesn't know survive a save.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutSettings {
+    /// The prefix key ("ctrl-b"); None: the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Action id → shortcut ("" unbinds it).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bindings: std::collections::BTreeMap<String, String>,
 }
 
 /// A preview left open: the machine, the path, and how it was read ("local" or
@@ -224,6 +238,7 @@ mod tests {
             font: FontSettings { family: Some("Iosevka".into()), size: Some(15.0), fallbacks: vec!["Noto Color Emoji".into()] },
             shown_hosts: vec![ShownHosts { server: "local".into(), hosts: vec!["studio".into()] }],
             download_dir: Some("/data/in".into()),
+            shortcuts: ShortcutSettings { prefix: Some("ctrl-a".into()), bindings: [("zoom".to_string(), String::new())].into() },
             theme: Some("Nord".into()),
             icon: Some("/home/me/icon.png".into()),
         };

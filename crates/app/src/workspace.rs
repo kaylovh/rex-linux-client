@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use crate::config::{self, FilesState, Settings, WorkspaceState};
 use crate::hosts::{HostEntry, machines_with_hosts, parse_hosts, shown_by_default};
 use crate::i18n::t;
-use crate::keys::gui_command;
+use crate::keys::{Action, Keymap};
 use crate::machines::{ConnState, MachineSpec, StartChoice, after_reconnect, start_choice, state_target, status_line};
 use crate::palette::{PaletteAction, PaletteEntry, PaletteSession, palette_entries, session_name};
 use crate::file_panel::{FilePanel, PanelEvent};
@@ -320,6 +320,8 @@ pub struct Workspace {
     /// One SFTP connection per ssh machine address.
     sftp: std::collections::HashMap<String, Arc<dyn files::FileSystem>>,
     palette: Entity<CommandState>,
+    /// The shortcuts in use.
+    keymap: Keymap,
     palette_entries: Vec<PaletteEntry>,
     tasks: Vec<Task<()>>,
 }
@@ -343,6 +345,7 @@ impl Workspace {
             }
         });
         let palette = cx.new(|cx| CommandState::new(t("Type a command or a session…", "输入命令或 session…"), window, cx));
+        let keymap = Keymap::from_settings(&init.settings.shortcuts).0;
         let files = cx.new(|cx| FilePanel::new(window, cx));
         let preview = cx.new(|_| PreviewPanel::new());
         cx.subscribe_in(&preview, window, |this, _, ev: &PreviewEvent, window, cx| match ev {
@@ -427,6 +430,7 @@ impl Workspace {
             local_fs: Arc::new(files::local::LocalFs),
             sftp: std::collections::HashMap::new(),
             palette,
+            keymap,
             palette_entries: Vec::new(),
             tasks: Vec::new(),
         };
@@ -1505,9 +1509,18 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some(cmd) = gui_command(ks) {
-            self.run(cmd, window, cx);
+        if let Some(a) = self.keymap.lookup(ks) {
+            self.run_action(a, window, cx);
             cx.stop_propagation();
+        }
+    }
+
+    /// Runs what a shortcut is bound to.
+    fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match a.command() {
+            Some(cmd) => self.run(cmd, window, cx),
+            // Task 8: the session switcher and Session(n).
+            None => {}
         }
     }
 
@@ -2443,6 +2456,7 @@ impl Workspace {
             }
         }
         self.settings = s;
+        self.keymap = Keymap::from_settings(&self.settings.shortcuts).0;
         if theme_changed {
             let (all, _) = crate::theme::load_all(self.config.as_deref());
             let th = crate::theme::find(&all, self.settings.theme.as_deref()).clone();
@@ -2833,7 +2847,10 @@ impl Workspace {
 
     /// Buttons for what otherwise only has a shortcut, at the right of the tab strip.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let main = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl-Shift" };
+        let tip = |label: &str, a: Action| match self.keymap.hint(a) {
+            Some(h) => format!("{label} ({h})"),
+            None => label.to_string(),
+        };
         let tool = |id: &'static str, icon: IconName, tip: String, cmd: Command, on: bool, cx: &mut Context<Self>| {
             let b = Button::new(id).ghost().size(ButtonSize::Xs).icon(icon).tooltip(tip).on_click(cx.listener(move |this, _, window, cx| this.run(cmd, window, cx)));
             if on { b.selected(true) } else { b }
@@ -2844,9 +2861,9 @@ impl Workspace {
             .items_center()
             .gap_0p5()
             .px_2()
-            .child(tool("tb-search", IconName::Search, format!("{} ({main}-F)", t("Search scrollback", "搜索回滚内容")), Command::Search, false, cx))
-            .child(tool("tb-palette", IconName::Command, format!("{} ({main}-P)", t("Command palette", "命令面板")), Command::Palette, false, cx))
-            .child(tool("tb-settings", IconName::Settings, format!("{} ({main}-,)", t("Settings", "设置")), Command::Settings, false, cx))
+            .child(tool("tb-search", IconName::Search, tip(t("Search scrollback", "搜索回滚内容"), Action::Search), Command::Search, false, cx))
+            .child(tool("tb-palette", IconName::Command, tip(t("Command palette", "命令面板"), Action::Palette), Command::Palette, false, cx))
+            .child(tool("tb-settings", IconName::Settings, tip(t("Settings", "设置"), Action::Settings), Command::Settings, false, cx))
     }
 
     fn pane_cell(&self, p: &rex_client::layout::Pane, cx: &mut Context<Self>) -> Div {
