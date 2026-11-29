@@ -386,6 +386,13 @@ impl SettingsView {
         self.search.read(cx).value().to_string()
     }
 
+/// Opens the Remote Hosts page's "Add Remote Host" form.
+    pub fn start_add_host(&mut self, cx: &mut Context<Self>) {
+        self.go(Page::Hosts, cx);
+        self.adding = true;
+        cx.notify();
+    }
+
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         if page != self.page {
             self.back.push(self.page);

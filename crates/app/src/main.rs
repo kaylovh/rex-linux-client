@@ -20,6 +20,7 @@ mod panes;
 mod server_info;
 mod settings_view;
 mod style;
+mod switcher;
 mod theme;
 mod transfers;
 mod workspace;

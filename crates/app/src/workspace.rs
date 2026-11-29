@@ -172,6 +172,8 @@ enum Modal {
     Transfer { req: TransferReq, folder: Entity<InputState>, target: Option<String> },
     /// The search bar over one pane.
     Search { block: String, input: Entity<InputState>, _sub: Subscription },
+    /// The session switcher under the session chip; `selected` indexes its rows.
+    Switcher { input: Entity<InputState>, selected: usize, _sub: Subscription },
 }
 
 /// What the transfer dialog is about: the items and where they come from.
@@ -294,6 +296,8 @@ pub struct Workspace {
     /// The app's insets in the window [left, top, right, bottom]: the border and shadow a
     /// client-decorated window draws around it. Measured as it paints.
     frame_insets: Rc<Cell<[f32; 4]>>,
+    /// Where the session chip is, in the window (the switcher opens under it).
+    chip_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The status bar menu for moving a panel.
     dock_menu: Option<Panel>,
     /// Preview tabs last seen (the preview opens when one is added, closes with the last).
@@ -426,6 +430,7 @@ impl Workspace {
             docks,
             dock_drag: None,
             frame_insets: Rc::new(Cell::new([0.0; 4])),
+            chip_bounds: Rc::new(Cell::new(Bounds::default())),
             dock_menu: None,
             preview_tabs: 0,
             transfer_fs: std::collections::HashMap::new(),
@@ -1438,11 +1443,18 @@ impl Workspace {
     }
 
     fn new_session(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_session_named(key, None, window, cx);
+    }
+
+    /// Creates a session on machine `key`, named `label` if given, and shows it.
+    fn new_session_named(&mut self, key: String, label: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(control) = self.machine(&key).and_then(|m| m.control.clone()) else { return };
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
-            let created = cx
-                .background_spawn(async move { control.call("session.create", json!({"initial_windows": [{"layout": shell_layout()}]})) })
-                .await;
+            let mut req = json!({"initial_windows": [{"layout": shell_layout()}]});
+            if let Some(l) = label {
+                req["label"] = json!(l);
+            }
+            let created = cx.background_spawn(async move { control.call("session.create", req) }).await;
             match created {
                 Ok(c) => {
                     let Some(id) = c["session_id"].as_str().map(str::to_string) else { return };
@@ -1496,6 +1508,10 @@ impl Workspace {
             }
             return;
         }
+        if matches!(self.modal, Modal::Switcher { .. }) && self.switcher_key(&ev.keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if matches!(self.modal, Modal::Palette) && self.palette_key(&ev.keystroke, window, cx) {
             cx.stop_propagation();
             return;
@@ -1538,8 +1554,17 @@ impl Workspace {
     fn run_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
         match a.command() {
             Some(cmd) => self.run(cmd, window, cx),
-            // Task 8: the session switcher and Session(n).
-            None => {}
+            None => match a {
+                Action::SessionSwitcher => self.open_switcher(window, cx),
+                Action::Session(n) => {
+                    let ids: Vec<(&str, Vec<&str>)> = self.machines.iter().map(|m| (m.spec.key.as_str(), m.model.sessions.iter().map(|s| s.id.as_str()).collect())).collect();
+                    let refs: Vec<(&str, &[&str])> = ids.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                    if let Some((m, s)) = crate::palette::session_order(&refs).into_iter().nth(n.saturating_sub(1) as usize) {
+                        self.open(m, s, window, cx);
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1683,6 +1708,262 @@ impl Workspace {
             return true;
         }
         false
+    }
+
+    // ---- session switcher --------------------------------------------------------
+
+    fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter or create…", "筛选或新建…")));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::Change = ev {
+                let first = crate::switcher::selectable(&this.switcher_rows(cx)).first().copied().unwrap_or(0);
+                if let Modal::Switcher { selected, .. } = &mut this.modal {
+                    *selected = first;
+                }
+                cx.notify();
+            }
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let rows = self.switcher_rows_for("");
+        // Start on the current session, else the first row.
+        let selected = rows
+            .iter()
+            .position(|r| matches!(r, crate::switcher::Row::Session { current: true, .. }))
+            .or_else(|| crate::switcher::selectable(&rows).first().copied())
+            .unwrap_or(0);
+        self.set_modal(Modal::Switcher { input, selected, _sub: sub }, cx);
+        cx.notify();
+    }
+
+    fn switcher_rows_for(&self, query: &str) -> Vec<crate::switcher::Row> {
+        let ms: Vec<crate::switcher::SwitchMachine> = self
+            .machines
+            .iter()
+            .map(|m| crate::switcher::SwitchMachine {
+                key: &m.spec.key,
+                name: &m.spec.name,
+                local: m.spec.local,
+                connected: m.conn == ConnState::Connected,
+                sessions: m.model.sessions.iter().map(|s| (s.id.as_str(), session_name(&s.id, &s.label))).collect(),
+            })
+            .collect();
+        let current = self.shown.as_deref().and_then(|k| self.machine(k).and_then(|m| m.model.current.as_deref().map(|s| (k, s))));
+        crate::switcher::rows(&ms, current, query, self.shown.as_deref())
+    }
+
+    fn switcher_rows(&self, cx: &App) -> Vec<crate::switcher::Row> {
+        let query = match &self.modal {
+            Modal::Switcher { input, .. } => input.read(cx).value().to_string(),
+            _ => String::new(),
+        };
+        self.switcher_rows_for(&query)
+    }
+
+    /// Up, Down, Enter and Escape in the switcher.
+    fn switcher_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return false;
+        }
+        let rows = self.switcher_rows(cx);
+        let sel = crate::switcher::selectable(&rows);
+        let Modal::Switcher { selected, .. } = &mut self.modal else { return false };
+        let at = sel.iter().position(|i| i == selected);
+        match ks.key.as_str() {
+            "down" => *selected = sel.get(at.map_or(0, |a| (a + 1).min(sel.len().saturating_sub(1)))).copied().unwrap_or(0),
+            "up" => *selected = sel.get(at.map_or(0, |a| a.saturating_sub(1))).copied().unwrap_or(0),
+            "enter" => {
+                let chosen = rows.get(*selected).cloned();
+                if let Some(row) = chosen {
+                    self.switcher_choose(row, window, cx);
+                }
+            }
+            "escape" => {
+                self.modal = Modal::None;
+                self.focus_terminal(window, cx);
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    fn switcher_choose(&mut self, row: crate::switcher::Row, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::switcher::Row;
+        let rows = self.switcher_rows(cx);
+        let Some(row) = crate::switcher::resolve(&rows, &row).cloned() else { return };
+        if matches!(row, Row::Header { .. }) {
+            return;
+        }
+        self.modal = Modal::None;
+        match row {
+            Row::Session { machine, id, .. } => self.open(machine, id, window, cx),
+            Row::Create { machine, label } => self.new_session_named(machine, Some(label), window, cx),
+            Row::NewSession => {
+                if let Some(k) = self.shown.clone() {
+                    self.new_session(k, window, cx);
+                }
+            }
+            Row::AddHost => {
+                self.open_settings_at(crate::settings_view::Page::Hosts, None, window, cx);
+                if let Modal::Settings { view, .. } = &self.modal {
+                    view.update(cx, |v, cx| v.start_add_host(cx));
+                }
+            }
+            Row::Header { .. } => {}
+        }
+        cx.notify();
+    }
+
+    /// The chip at the left of the tab strip: the shown session and its machine.
+    fn render_session_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::style::palette();
+        let (session, machine) = match self.shown_machine() {
+            Some(m) => (
+                m.model.current.as_deref().and_then(|id| m.model.sessions.iter().find(|s| s.id == id)).map(|s| session_name(&s.id, &s.label)).unwrap_or_else(|| t("No session", "无 session").into()),
+                m.spec.name.clone(),
+            ),
+            None => (t("No session", "无 session").into(), String::new()),
+        };
+        let bounds = self.chip_bounds.clone();
+        let open = matches!(self.modal, Modal::Switcher { .. });
+        let tip = match self.keymap.hint(Action::SessionSwitcher) {
+            Some(h) => format!("{} ({h})", t("Switch session", "切换 session")),
+            None => t("Switch session", "切换 session").into(),
+        };
+        div()
+            .id("session-chip")
+            .flex_none()
+            .relative()
+            .ml_2()
+            .h(px(28.))
+            .max_w(px(260.))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(p.line))
+            .when(open, |d| d.bg(rgb(p.hover_bg)))
+            .hover(move |s| s.bg(rgb(p.hover_bg)))
+            .cursor_pointer()
+            .text_sm()
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if matches!(this.modal, Modal::Switcher { .. }) {
+                    this.modal = Modal::None;
+                    cx.notify();
+                } else {
+                    this.open_switcher(window, cx);
+                }
+            }))
+            .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(rgb(p.text)).child(session))
+            .when(!machine.is_empty(), |d| d.child(div().flex_none().text_xs().text_color(rgb(p.muted)).child(format!("/ {machine}"))))
+            .child(gpui_component::Icon::new(IconName::ChevronDown).size(px(12.)).text_color(rgb(p.muted)))
+    }
+
+    /// The switcher popover, under the chip, over a backdrop that closes it.
+    fn render_switcher(&self, input: &Entity<InputState>, selected: usize, cx: &mut Context<Self>) -> AnyElement {
+        use crate::switcher::Row;
+        let p = crate::style::palette();
+        let rows = self.switcher_rows(cx);
+        let b = self.chip_bounds.get();
+        let inset = self.frame_insets.get();
+        let (left, top) = (f32::from(b.origin.x) - inset[0], f32::from(b.origin.y + b.size.height) - inset[1] + 4.);
+        let new_hint = self.keymap.hint(Action::NewSession);
+        let mut list = div().id("switcher-list").flex().flex_col().gap_0p5().px_1p5().pb_1p5().max_h(px(420.)).overflow_y_scroll();
+        for (i, row) in rows.iter().enumerate() {
+            let r = row.clone();
+            let click = cx.listener(move |this, _, window, cx| this.switcher_choose(r.clone(), window, cx));
+            let el = match row {
+                Row::Header { name, local } => {
+                    let (icon, tint) = if *local { (IconName::SquareTerminal, crate::theme::tile::TERMINAL) } else { (IconName::Globe, crate::theme::tile::HOSTS) };
+                    crate::style::group_header(icon, tint, name.clone()).into_any_element()
+                }
+                Row::Session { name, current, n, .. } => crate::style::pill(i == selected)
+                    .id(SharedString::from(format!("sw-{i}")))
+                    .h(px(30.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .on_click(click)
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name.clone()))
+                    .when(*current, |d| d.child(gpui_component::Icon::new(IconName::Check).size(px(13.))))
+                    .children(n.and_then(|n| self.keymap.hint(Action::Session(n))).map(|h| div().flex_none().text_xs().opacity(0.6).child(h)))
+                    .into_any_element(),
+                Row::Create { label, machine } => {
+                    let mname = self.machine(machine).map(|m| m.spec.name.clone()).unwrap_or_default();
+                    crate::style::pill(i == selected)
+                        .id(SharedString::from(format!("sw-{i}")))
+                        .h(px(30.))
+                        .text_sm()
+                        .cursor_pointer()
+                        .on_click(click)
+                        .child(gpui_component::Icon::new(IconName::Plus).size(px(13.)))
+                        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("{} \"{label}\" {} {mname}", t("Create session", "新建 session"), t("on", "于"))))
+                        .into_any_element()
+                }
+                Row::NewSession => div()
+                    .flex()
+                    .flex_col()
+                    .child(div().h(px(1.)).mx_1().my_1().bg(rgb(p.line)))
+                    .child(
+                        crate::style::pill(i == selected)
+                            .id(SharedString::from(format!("sw-{i}")))
+                            .h(px(30.))
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(click)
+                            .child(gpui_component::Icon::new(IconName::Plus).size(px(13.)))
+                            .child(div().flex_1().child(t("New Session", "新建 session")))
+                            .children(new_hint.clone().map(|h| div().flex_none().text_xs().opacity(0.6).child(h))),
+                    )
+                    .into_any_element(),
+                Row::AddHost => crate::style::pill(i == selected)
+                    .id(SharedString::from(format!("sw-{i}")))
+                    .h(px(30.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .on_click(click)
+                    .child(gpui_component::Icon::new(IconName::Globe).size(px(13.)))
+                    .child(div().flex_1().child(t("Add Remote Host…", "添加远程主机…")))
+                    .into_any_element(),
+            };
+            list = list.child(el);
+        }
+        div()
+            .id("switcher-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.modal = Modal::None;
+                    this.focus_terminal(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("switcher")
+                    .absolute()
+                    .left(px(left.max(4.)))
+                    .top(px(top.max(4.)))
+                    .w(px(360.))
+                    .flex()
+                    .flex_col()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .bg(rgb(p.card))
+                    .shadow_xl()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().p_1p5().child(Input::new(input).cleanable(false)))
+                    .child(list),
+            )
+            .into_any_element()
     }
 
     fn open_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2656,6 +2937,7 @@ impl Workspace {
         let this = cx.weak_entity();
         match &self.modal {
             Modal::None | Modal::Search { .. } => None,
+            Modal::Switcher { input, selected, .. } => Some(self.render_switcher(input, *selected, cx)),
             Modal::Palette => Some({
                 let p = crate::style::palette();
                 let highlighted = self.palette.read(cx).highlighted();
@@ -3832,6 +4114,7 @@ impl Render for Workspace {
                     .h(px(40.))
                     .flex()
                     .items_center()
+                    .child(self.render_session_chip(cx))
                     .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).pill(true).renamable(true).confirm_close(true).addable(true)))
                     .child(self.render_toolbar(cx)),
             )
