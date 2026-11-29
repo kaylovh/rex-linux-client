@@ -18,6 +18,7 @@ use crate::config::{FontSettings, Language, MachineConfig, Settings, ShownHosts}
 use crate::hosts::{shown_for, toggle_shown};
 use crate::i18n::t;
 use crate::machines::validate_machine;
+use crate::style::*;
 
 /// The terminal's look from the settings; what isn't set follows the theme.
 pub fn terminal_config(font: &FontSettings) -> TerminalConfig {
@@ -263,116 +264,6 @@ impl Focusable for SettingsView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
-}
-
-/// Colors of the sheet, from the window's theme.
-struct Palette {
-    sheet: u32,
-    sidebar: u32,
-    card: u32,
-    line: u32,
-    text: u32,
-    muted: u32,
-    accent: u32,
-    hover: u32,
-    selected: u32,
-    error: u32,
-    success: u32,
-    warning: u32,
-}
-
-fn palette() -> Palette {
-    let th = crate::theme::current();
-    let u = th.ui;
-    Palette {
-        sheet: u.background,
-        sidebar: u.panel,
-        card: u.elevated,
-        line: if th.dark { blend(u.elevated, 0xffffff, 0.07) } else { blend(u.elevated, 0x000000, 0.08) },
-        text: u.text,
-        muted: u.muted,
-        accent: u.accent,
-        hover: u.hover,
-        selected: u.selected,
-        error: u.error,
-        success: u.success,
-        warning: u.warning,
-    }
-}
-
-/// `a` moved toward `b` by `f` (0..1).
-fn blend(a: u32, b: u32, f: f32) -> u32 {
-    let ch = |c: u32, s: u32| ((c >> s) & 0xff) as f32;
-    let mix = |s: u32| ((ch(a, s) + (ch(b, s) - ch(a, s)) * f).round().clamp(0.0, 255.0) as u32) << s;
-    mix(16) | mix(8) | mix(0)
-}
-
-fn tile(icon: IconName, tint: u32, size: f32) -> Div {
-    div()
-        .flex_none()
-        .size(px(size))
-        .rounded(px(size * 0.25))
-        .bg(rgb(tint))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(gpui_component::Icon::new(icon).size(px(size * 0.6)).text_color(rgb(crate::theme::tile::GLYPH)))
-}
-
-fn section(title: impl Into<SharedString>) -> Div {
-    let p = palette();
-    let title = title.into();
-    div().pt_6().pb_2().px_1().text_base().font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text)).when(!title.is_empty(), |d| d.child(title))
-}
-
-fn card() -> Div {
-    let p = palette();
-    div().flex().flex_col().rounded_xl().bg(rgb(p.card)).border_1().border_color(rgb(p.line))
-}
-
-fn divider() -> Div {
-    div().h(px(1.)).mx_4().bg(rgb(palette().line))
-}
-
-/// A card row: a title with an optional line under it on the left, `right` on the right.
-fn row(title: impl Into<SharedString>, subtitle: Option<String>, right: impl IntoElement) -> Div {
-    let p = palette();
-    div()
-        .flex()
-        .items_center()
-        .gap_4()
-        .px_4()
-        .py(px(if subtitle.is_some() { 12. } else { 10. }))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(div().text_sm().text_color(rgb(p.text)).child(title.into()))
-                .children(subtitle.map(|s| div().text_xs().text_color(rgb(p.muted)).child(s))),
-        )
-        .child(div().flex_none().flex().items_center().gap_2().child(right))
-}
-
-fn note(text: impl Into<SharedString>) -> Div {
-    let p = palette();
-    div()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .px_1()
-        .pt_2()
-        .text_xs()
-        .text_color(rgb(p.muted))
-        .child(gpui_component::Icon::new(IconName::Info).size(px(12.)).text_color(rgb(p.muted)))
-        .child(text.into())
-}
-
-fn kbd(text: &str) -> Div {
-    let p = palette();
-    div().px_1p5().py_0p5().rounded_md().border_1().border_color(rgb(p.line)).bg(rgb(p.sidebar)).text_xs().text_color(rgb(p.text)).child(text.to_string())
 }
 
 impl SettingsView {
@@ -1262,12 +1153,6 @@ mod tests {
         assert!(!compatible(14, 19));
     }
 
-    #[test]
-    fn blend_mixes_channels() {
-        assert_eq!(blend(0x000000, 0xffffff, 0.5), 0x808080);
-        assert_eq!(blend(0x123456, 0xffffff, 0.0), 0x123456);
-        assert_eq!(blend(0x123456, 0x000000, 1.0), 0x000000);
-    }
 
     #[test]
     fn parse_font_fields() {

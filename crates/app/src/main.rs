@@ -19,6 +19,7 @@ mod preview;
 mod panes;
 mod server_info;
 mod settings_view;
+mod style;
 mod theme;
 mod transfers;
 mod workspace;
