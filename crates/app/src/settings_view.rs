@@ -226,6 +226,12 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// The shortcut being recorded, if the page that shows it is open: keys go to the
+/// recorder only there.
+pub fn active_recording(page: Page, recording: Option<Target>) -> Option<Target> {
+    recording.filter(|_| page == Page::Shortcuts)
+}
+
 /// The sheet's fields, applied as they change.
 pub struct SettingsView {
     page: Page,
@@ -394,6 +400,9 @@ impl SettingsView {
     }
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page != Page::Shortcuts {
+            self.stop_recording();
+        }
         if page != self.page {
             self.back.push(self.page);
             self.forward.clear();
@@ -407,6 +416,9 @@ impl SettingsView {
         if let Some(p) = from.pop() {
             to.push(self.page);
             self.page = p;
+            if p != Page::Shortcuts {
+                self.stop_recording();
+            }
             cx.notify();
         }
     }
@@ -982,6 +994,12 @@ impl SettingsView {
         Keymap::from_settings(&self.shortcuts).0
     }
 
+    fn stop_recording(&mut self) {
+        self.recording = None;
+        self.record_note = None;
+        self.conflict = None;
+    }
+
     /// Starts recording a new shortcut for `target` (from "Change…" or the palette).
     pub fn record(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Shortcuts {
@@ -1156,7 +1174,19 @@ impl SettingsView {
     fn render_shortcuts(&self, cx: &mut Context<Self>) -> Div {
         let km = self.keymap();
         let prefix_name = km.prefix().display();
-        let mut out = div().flex().flex_col().child(section(t("Prefix", "前缀")).pt_0()).child(card().child(self.shortcut_row(Target::Prefix, &km, cx)));
+        let p = palette();
+        // Where the keys go is said at the top, whatever row is being recorded.
+        let prompt = self.recording.map(|target| {
+            card().border_color(rgb(p.accent)).child(row(
+                format!("{} {}", t("Recording:", "正在录制:"), Self::target_label(target)),
+                Some(t("Press a shortcut… Esc cancels, Backspace clears", "请按下快捷键… Esc 取消,Backspace 清除").into()),
+                Button::new("sc-record-cancel").ghost().size(ButtonSize::Xs).label(t("Cancel", "取消")).on_click(cx.listener(|this, _, _, cx| {
+                    this.stop_recording();
+                    cx.notify();
+                })),
+            ))
+        });
+        let mut out = div().flex().flex_col().children(prompt.map(|c| div().pb_4().child(c))).child(section(t("Prefix", "前缀")).pt_0()).child(card().child(self.shortcut_row(Target::Prefix, &km, cx)));
         for g in Group::ALL {
             let mut c = card();
             for (i, a) in Action::ALL.iter().filter(|a| a.group() == *g).enumerate() {
@@ -1264,7 +1294,7 @@ impl Render for SettingsView {
             .text_color(rgb(p.text))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 // While recording, every key is the new shortcut's.
-                if let Some(target) = this.recording {
+                if let Some(target) = active_recording(this.page, this.recording) {
                     cx.stop_propagation();
                     this.record_key(target, &ev.keystroke, cx);
                 }
@@ -1319,6 +1349,14 @@ mod tests {
         for bad in [0.0, -4.0, 500.0, f32::NAN] {
             assert_eq!(terminal_config(&FontSettings { family: None, size: Some(bad), fallbacks: vec![] }).appearance().font_size(), None);
         }
+    }
+
+    #[test]
+    fn recording_only_on_the_shortcuts_page() {
+        let t = Some(Target::Action(Action::Zoom));
+        assert_eq!(active_recording(Page::Shortcuts, t), t);
+        assert_eq!(active_recording(Page::Hosts, t), None);
+        assert_eq!(active_recording(Page::Shortcuts, None), None);
     }
 
     #[test]

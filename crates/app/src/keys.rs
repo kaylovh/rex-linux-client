@@ -233,10 +233,11 @@ impl Shortcut {
                 _ => break,
             }
         }
-        if rest.is_empty() {
+        let key = rest.to_lowercase();
+        if !known_key(&key) {
             return None;
         }
-        sc.key = rest.to_lowercase();
+        sc.key = key;
         Some(sc)
     }
 
@@ -296,6 +297,16 @@ impl Shortcut {
     pub fn from_keystroke(ks: &Keystroke) -> Shortcut {
         let m = &ks.modifiers;
         Shortcut { key: ks.key.to_lowercase(), ctrl: m.control, shift: m.shift, alt: m.alt, cmd: m.platform }
+    }
+}
+
+/// A key name GPUI reports: one printable character, or a named key.
+fn known_key(k: &str) -> bool {
+    const NAMED: &[&str] = &["enter", "escape", "tab", "space", "backspace", "delete", "insert", "home", "end", "pageup", "pagedown", "up", "down", "left", "right"];
+    let mut chars = k.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => !c.is_whitespace() && !c.is_control(),
+        _ => NAMED.contains(&k) || k.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n)),
     }
 }
 
@@ -361,7 +372,8 @@ impl Keymap {
         let mut notes = Vec::new();
         let bad = |what: &str, v: &str| format!("{} {what}: \"{v}\"", t("Shortcut setting not used:", "未使用的快捷键设置:"));
         if let Some(p) = &s.prefix {
-            match Shortcut::parse(p) {
+            // The same rule as recording one: Ctrl or Alt, no Cmd.
+            match Shortcut::parse(p).filter(|p| (p.ctrl || p.alt) && !p.cmd) {
                 Some(p) => km.prefix = p,
                 None => notes.push(bad("prefix", p)),
             }
@@ -435,6 +447,8 @@ pub enum Refusal {
     PrefixNeedsCtrlOrAlt,
     /// Only a modifier was pressed.
     ModifierOnly,
+    /// A key a shortcut can't use.
+    UnknownKey,
 }
 
 impl Refusal {
@@ -443,6 +457,7 @@ impl Refusal {
             Refusal::NeedsModifier => t("Use Ctrl, Alt or Cmd with the key.", "请配合 Ctrl、Alt 或 Cmd 使用。"),
             Refusal::PrefixNeedsCtrlOrAlt => t("The prefix needs Ctrl or Alt.", "前缀键需要 Ctrl 或 Alt。"),
             Refusal::ModifierOnly => t("Press a key with the modifiers.", "请在按住修饰键的同时按一个键。"),
+            Refusal::UnknownKey => t("This key can't be used in a shortcut.", "这个键不能用作快捷键。"),
         }
     }
 }
@@ -453,6 +468,9 @@ pub fn accept(t: Target, ks: &Keystroke) -> Result<Shortcut, Refusal> {
         return Err(Refusal::ModifierOnly);
     }
     let sc = Shortcut::from_keystroke(ks);
+    if !known_key(&sc.key) {
+        return Err(Refusal::UnknownKey);
+    }
     match t {
         Target::Prefix if !(sc.ctrl || sc.alt) || sc.cmd => Err(Refusal::PrefixNeedsCtrlOrAlt),
         Target::Action(_) if !(sc.ctrl || sc.alt || sc.cmd) => Err(Refusal::NeedsModifier),
@@ -666,6 +684,7 @@ mod tests {
         assert_eq!(a("shift-t"), Err(Refusal::NeedsModifier));
         assert_eq!(a("ctrl-shift-t"), Ok(Shortcut::parse("ctrl-shift-t").unwrap()));
         assert_eq!(a("shift"), Err(Refusal::ModifierOnly));
+        assert_eq!(a("ctrl-printscreen"), Err(Refusal::UnknownKey));
         let p = |s: &str| accept(Target::Prefix, &ks(s));
         assert_eq!(p("shift-a"), Err(Refusal::PrefixNeedsCtrlOrAlt));
         assert_eq!(p("cmd-a"), Err(Refusal::PrefixNeedsCtrlOrAlt));
@@ -724,6 +743,28 @@ mod tests {
     fn prefix_conflicts_with_action() {
         let km = Keymap::defaults();
         assert_eq!(km.user_of(&Shortcut::parse("ctrl-b").unwrap()), Some(Target::Prefix));
+    }
+
+    #[test]
+    fn unknown_key_names_are_refused() {
+        assert_eq!(Shortcut::parse("ctrl+shift+t"), None);
+        assert_eq!(Shortcut::parse("ctrl-shift-return"), None);
+        assert_eq!(Shortcut::parse("ctrl-shift-enter").unwrap().key, "enter");
+        assert_eq!(Shortcut::parse("alt-f12").unwrap().key, "f12");
+        assert_eq!(Shortcut::parse("ctrl-,").unwrap().key, ",");
+        assert_eq!(Shortcut::parse("ctrl-pagedown").unwrap().key, "pagedown");
+        let (km, notes) = Keymap::from_settings(&settings(None, &[("new_tab", "ctrl+shift+t")]));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(act(&km, &format!("{MAIN}t")), Some(Action::NewTab));
+    }
+
+    #[test]
+    fn prefix_from_file_needs_ctrl_or_alt() {
+        for bad in ["a", "shift-a", "cmd-a", "ctrl+a"] {
+            let (km, notes) = Keymap::from_settings(&settings(Some(bad), &[]));
+            assert_eq!(notes.len(), 1, "{bad}: {notes:?}");
+            assert_eq!(km.prefix(), &default_prefix(), "{bad}");
+        }
     }
 
     #[test]

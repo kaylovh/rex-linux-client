@@ -1627,15 +1627,20 @@ impl Workspace {
             .iter()
             .map(|e| {
                 let (label, hint, icon, submenu) = (SharedString::from(e.label.clone()), e.hint.clone(), e.icon, e.submenu);
-                CommandItem::new(e.key.clone(), e.label.clone()).render(move |_, _, _| {
+                CommandItem::new(e.key.clone(), e.label.clone()).render(move |row, _, _| {
                     let p = crate::style::palette();
+                    let on = row.is_highlighted();
+                    // The highlighted row is an accent pill, as in the sidebar and the switcher;
+                    // it reaches over the row's own padding to cover its frame.
                     div()
                         .flex()
-                        .w_full()
+                        .flex_1()
+                        .min_w_0()
                         .h(px(28.))
                         .items_center()
                         .gap_2p5()
-                        .child(gpui_component::Icon::new(icon).size(px(15.)).text_color(rgb(p.muted)))
+                        .when(on, |d| d.mx(px(-8.)).px(px(8.)).my(px(-6.)).py(px(6.)).h(px(40.)).rounded_md().bg(rgb(p.selected_bg)).text_color(rgb(p.selected_fg)))
+                        .child(gpui_component::Icon::new(icon).size(px(15.)).text_color(rgb(if on { p.selected_fg } else { p.muted })))
                         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label.clone()))
                         .children(hint.clone().map(|h| crate::style::kbd_chips(&h)))
                         .when(submenu, |d| d.child(gpui_component::Icon::new(IconName::ChevronRight).size(px(14.)).text_color(rgb(p.muted))))
@@ -1680,6 +1685,7 @@ impl Workspace {
                     this.save_state(window, cx);
                     cx.notify();
                 }
+                PaletteAction::Act(a) => this.run_action(a, window, cx),
                 PaletteAction::Enter(_) => {}
             });
         }));

@@ -130,11 +130,20 @@ pub fn kbd(text: &str) -> Div {
     div().px_1p5().py_0p5().rounded_md().border_1().border_color(rgb(p.line)).bg(rgb(p.sidebar)).text_xs().text_color(rgb(p.text)).child(text.to_string())
 }
 
-/// Black or white, whichever reads better on `bg`.
+/// Relative luminance (WCAG).
+fn luminance(c: u32) -> f32 {
+    let ch = |s: u32| {
+        let v = ((c >> s) & 0xff) as f32 / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+}
+
+/// Black or white, whichever has the higher contrast on `bg`.
 fn readable_on(bg: u32) -> u32 {
-    let ch = |s: u32| ((bg >> s) & 0xff) as f32 / 255.0;
-    let l = 0.299 * ch(16) + 0.587 * ch(8) + 0.114 * ch(0);
-    if l > 0.6 { 0x000000 } else { 0xffffff }
+    let l = luminance(bg);
+    // Contrast with black is (l + 0.05) / 0.05, with white 1.05 / (l + 0.05).
+    if (l + 0.05) * (l + 0.05) > 0.0525 { 0x000000 } else { 0xffffff }
 }
 
 /// A rounded row background: the accent when selected, a soft fill under the pointer.
@@ -219,6 +228,13 @@ mod tests {
         assert_eq!(blend(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(blend(0x123456, 0xffffff, 0.0), 0x123456);
         assert_eq!(blend(0x123456, 0x000000, 1.0), 0x000000);
+    }
+
+    #[test]
+    fn selected_text_reads_on_any_accent() {
+        for accent in [0x22c55e, 0x06b6d4, 0x14b8a6, 0x0ea5e9, 0xf97316, 0x3b82f6, 0x8b5cf6, 0xeab308, 0x000000, 0xffffff] {
+            assert!(contrast(readable_on(accent), accent) >= 4.5, "{accent:06x}");
+        }
     }
 
     #[test]

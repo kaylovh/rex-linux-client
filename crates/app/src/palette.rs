@@ -46,6 +46,8 @@ impl Sub {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     Run(Command),
+    /// A keymap action with no window command (the session switcher).
+    Act(Action),
     Open { machine: String, session: String },
     NewSession(String),
     Enter(Sub),
@@ -201,6 +203,15 @@ pub fn palette_entries(cx: &PaletteContext, level: Option<Sub>, query_empty: boo
         let hint = action_id.and_then(|a| cx.keymap.hint(a)).or_else(|| key.map(|k| format!("{prefix} {k}")));
         out.push(PaletteEntry { key: format!("cmd:{cmd:?}"), label: t(en, zh).into(), hint, action: PaletteAction::Run(cmd), icon, submenu: false, action_id });
     }
+    out.push(PaletteEntry {
+        key: "act:SessionSwitcher".into(),
+        label: Action::SessionSwitcher.label(),
+        hint: cx.keymap.hint(Action::SessionSwitcher),
+        action: PaletteAction::Act(Action::SessionSwitcher),
+        icon: IconName::SquareTerminal,
+        submenu: false,
+        action_id: Some(Action::SessionSwitcher),
+    });
     for sub in Sub::ALL {
         let rows = leaves(cx, sub);
         if rows.is_empty() {
@@ -316,6 +327,15 @@ mod tests {
         let e = palette_entries(&ctx(&f, true), None, true);
         let new_tab = e.iter().find(|x| x.action == PaletteAction::Run(Command::NewTab)).unwrap();
         assert_eq!(new_tab.hint.as_deref(), Some(format!("{} c", f.keymap.prefix().display()).as_str()));
+    }
+
+    #[test]
+    fn palette_opens_the_switcher() {
+        let f = fx();
+        let e = palette_entries(&ctx(&f, false), None, true);
+        let sw = e.iter().find(|x| x.action == PaletteAction::Act(Action::SessionSwitcher)).expect("a switcher entry");
+        assert_eq!(sw.action_id, Some(Action::SessionSwitcher));
+        assert_eq!(sw.hint, f.keymap.hint(Action::SessionSwitcher));
     }
 
     #[test]

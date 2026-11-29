@@ -63,11 +63,34 @@ pub struct Settings {
 #[serde(default)]
 pub struct ShortcutSettings {
     /// The prefix key ("ctrl-b"); None: the default.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prefix")]
     pub prefix: Option<String>,
     /// Action id → shortcut ("" unbinds it).
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "lenient_bindings")]
     pub bindings: std::collections::BTreeMap<String, String>,
+}
+
+/// A value that isn't text as its JSON text, so one bad entry doesn't make the whole settings
+/// file unreadable; the keymap then reports it as a shortcut it can't use.
+fn as_text(v: serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s,
+        other => other.to_string(),
+    }
+}
+
+fn lenient_prefix<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => None,
+        v => Some(as_text(v)),
+    })
+}
+
+fn lenient_bindings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Object(m) => m.into_iter().map(|(k, v)| (k, as_text(v))).collect(),
+        _ => Default::default(),
+    })
 }
 
 /// A preview left open: the machine, the path, and how it was read ("local" or
@@ -227,6 +250,18 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_bad_shortcut_value_keeps_the_rest() {
+        let s: Settings = serde_json::from_str(r#"{"language": "zh", "shortcuts": {"bindings": {"zoom": null, "new_tab": "ctrl-alt-t", "split_right": 5}}}"#).unwrap();
+        assert_eq!(s.language, Language::Zh);
+        assert_eq!(s.shortcuts.bindings.get("new_tab").map(String::as_str), Some("ctrl-alt-t"));
+        assert_eq!(s.shortcuts.bindings.get("zoom").map(String::as_str), Some("null"));
+        assert_eq!(s.shortcuts.bindings.get("split_right").map(String::as_str), Some("5"));
+        let s: Settings = serde_json::from_str(r#"{"language": "zh", "shortcuts": {"prefix": 7}}"#).unwrap();
+        assert_eq!(s.language, Language::Zh);
+        assert_eq!(s.shortcuts.prefix.as_deref(), Some("7"));
     }
 
     #[test]
