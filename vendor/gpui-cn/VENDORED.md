@@ -18,5 +18,6 @@ Local changes (each changed file says so at its top):
   `engine.rs` and `FrameHandle::search` in `source.rs` (never routed to the byte source);
   `TerminalState::search`, `search_step`, `search_info` in `state.rs`; highlights drawn in
   `element.rs`.
+- `src/tabs.rs`: `Tabs::pill` (rounded tabs, no outline, shoulders, separators or hairline).
 - `tests/terminal_rex.rs` (new) and its `[[test]]` entry in `Cargo.toml`; the
   `resolver` line is removed from `Cargo.toml` (the workspace sets it).

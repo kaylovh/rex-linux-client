@@ -71,9 +71,21 @@ pub fn diff(current: &[String], wanted: &[String]) -> (Vec<String>, Vec<String>)
     (add, remove)
 }
 
+/// Whether panes show a title line: only when the tab is split, so a lone terminal keeps every row.
+pub fn pane_titles_shown(pane_count: usize) -> bool {
+    pane_count > 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_titles_only_with_splits() {
+        assert!(!pane_titles_shown(1));
+        assert!(pane_titles_shown(2));
+        assert!(pane_titles_shown(4));
+    }
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()

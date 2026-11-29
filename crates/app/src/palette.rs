@@ -28,6 +28,12 @@ pub struct PaletteSession<'a> {
     pub current: bool,
 }
 
+/// Every session as (machine key, session id), machines in sidebar order and each one's
+/// sessions in its own order: what Alt-1…9 count through.
+pub fn session_order(machines: &[(&str, &[&str])]) -> Vec<(String, String)> {
+    machines.iter().flat_map(|(m, ids)| ids.iter().map(move |id| (m.to_string(), id.to_string()))).collect()
+}
+
 /// A session's name in lists: its label, or the end of its id.
 pub fn session_name(id: &str, label: &str) -> String {
     if label.is_empty() {
@@ -123,6 +129,16 @@ mod tests {
         // A session with no label shows the end of its id.
         assert!(opens.iter().any(|x| x.label.contains("s2")));
         assert!(e.iter().any(|x| x.action == PaletteAction::NewSession("m:dev".into())));
+    }
+
+    #[test]
+    fn session_order_follows_sidebar() {
+        let a: &[&str] = &["s1", "s2"];
+        let b: &[&str] = &["s3"];
+        let o = session_order(&[("local", a), ("m:dev", b)]);
+        let want: Vec<(String, String)> = [("local", "s1"), ("local", "s2"), ("m:dev", "s3")].iter().map(|(m, s)| (m.to_string(), s.to_string())).collect();
+        assert_eq!(o, want);
+        assert!(session_order(&[]).is_empty());
     }
 
     #[test]

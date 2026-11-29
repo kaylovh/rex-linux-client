@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_cn::{
-    Button, ButtonSize, CommandDialog, CommandEvent, CommandItem, CommandState, Dialog, Input, Sidebar, SidebarGroup, SidebarMenuButton,
+    Button, ButtonSize, CommandDialog, CommandEvent, CommandItem, CommandState, Dialog, Input,
     Tab, Tabs, TabsEvent, TabsState,
 };
 use gpui_kit::base::input::{InputEvent, InputState};
@@ -120,15 +120,9 @@ fn no_sessions_text(km: &Keymap) -> String {
     }
 }
 
-fn status_badge(s: Status) -> Option<&'static str> {
-    match s {
-        Status::Idle => None,
-        Status::Working => Some("…"),
-        Status::Blocked => Some("!"),
-        Status::Error => Some("×"),
-        Status::Done => Some("✓"),
-    }
-}
+
+/// The height of a pane's title line (shown only in a split tab).
+const PANE_TITLE_H: f32 = 20.;
 
 /// What the window starts with (from the command line, the settings and the saved state).
 pub struct Init {
@@ -880,7 +874,7 @@ impl Workspace {
                     match have.iter().find(|(h, _)| h == id) {
                         Some((_, l)) if l != label => tabs.rename(id.clone(), label.clone(), cx),
                         Some(_) => {}
-                        None => tabs.insert(i.min(tabs.tabs().len()), Tab::new(id.clone(), label.clone()), cx),
+                        None => tabs.insert(i.min(tabs.tabs().len()), Tab::new(id.clone(), label.clone()).with_icon(IconName::SquareTerminal), cx),
                     }
                 }
             }
@@ -2796,8 +2790,22 @@ impl Workspace {
 
     // ---- drawing ----------------------------------------------------------------------
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Sidebar {
-        let mut bar = Sidebar::new();
+    /// Alt-1…9 (or as set) for the sessions in sidebar order.
+    fn session_hints(&self) -> std::collections::HashMap<(String, String), String> {
+        let ids: Vec<(&str, Vec<&str>)> = self.machines.iter().map(|m| (m.spec.key.as_str(), m.model.sessions.iter().map(|s| s.id.as_str()).collect())).collect();
+        let refs: Vec<(&str, &[&str])> = ids.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        crate::palette::session_order(&refs)
+            .into_iter()
+            .take(9)
+            .enumerate()
+            .filter_map(|(i, key)| self.keymap.hint(Action::Session(i as u8 + 1)).map(|h| (key, h)))
+            .collect()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::style::palette();
+        let hints = self.session_hints();
+        let mut list = div().id("sessions-list").size_full().overflow_y_scroll().flex().flex_col().gap_0p5().px_2().pb_2();
         for m in &self.machines {
             let key = m.spec.key.clone();
             let via = m
@@ -2808,64 +2816,100 @@ impl Workspace {
                 .filter(|p| !p.spec.local)
                 .map(|p| format!(" ({} {})", t("via", "经"), p.spec.name))
                 .unwrap_or_default();
-            let mut group = SidebarGroup::new().id(SharedString::from(format!("machine-{key}"))).label(match m.conn.status(m.unresponsive) {
-                Some(s) => format!("{}{via} · {s}", m.spec.name),
-                None => format!("{}{via}", m.spec.name),
-            });
+            let (icon, tint) = if m.spec.local { (IconName::SquareTerminal, crate::theme::tile::TERMINAL) } else { (IconName::Globe, crate::theme::tile::HOSTS) };
+            let dot = match (&m.conn, m.unresponsive) {
+                (ConnState::Connected, false) => p.success,
+                (ConnState::Failed(_), _) => p.error,
+                _ => p.warning,
+            };
+            let mut header = crate::style::group_header(icon, tint, format!("{}{via}", m.spec.name))
+                .pt_3()
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(dot)))
+                .child(div().flex_1());
             if m.conn == ConnState::Connected {
                 let k = key.clone();
-                group = group.action(
+                header = header.child(
                     Button::new(SharedString::from(format!("info-{key}")))
                         .ghost()
-                        .label("ⓘ")
+                        .size(ButtonSize::Xs)
+                        .icon(IconName::Info)
+                        .tooltip(t("Server info", "服务端信息"))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_server_info(k.clone(), window, cx))),
                 );
             }
+            list = list.child(header);
+            if let Some(s) = m.conn.status(m.unresponsive) {
+                list = list.child(div().px_2().pb_1().text_xs().text_color(rgb(p.muted)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(s));
+            }
             if matches!(m.conn, ConnState::Failed(_) | ConnState::Reconnecting) || m.unresponsive {
                 let k = key.clone();
-                group = group.child(
-                    SidebarMenuButton::new(SharedString::from(format!("retry-{key}")))
-                        .label(t("Reconnect now", "立即重连"))
-                        .on_click(cx.listener(move |this, _, window, cx| this.reconnect_machine(k.clone(), window, cx))),
+                list = list.child(
+                    div().px_1().pb_1().child(
+                        Button::new(SharedString::from(format!("retry-{key}")))
+                            .size(ButtonSize::Xs)
+                            .icon(IconName::RefreshCw)
+                            .label(t("Reconnect now", "立即重连"))
+                            .on_click(cx.listener(move |this, _, window, cx| this.reconnect_machine(k.clone(), window, cx))),
+                    ),
                 );
             }
             let shown = self.shown.as_deref() == Some(key.as_str());
             for s in &m.model.sessions {
                 let (k, id) = (key.clone(), s.id.clone());
-                let mut button = SidebarMenuButton::new(SharedString::from(format!("session-{key}-{}", s.id)))
-                    .label(session_name(&s.id, &s.label))
-                    .selected(shown && m.model.current.as_deref() == Some(s.id.as_str()))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open(k.clone(), id.clone(), window, cx)));
-                if let Some(b) = status_badge(m.model.session_status(&s.id)) {
-                    button = button.badge(b);
-                }
+                let selected = shown && m.model.current.as_deref() == Some(s.id.as_str());
+                let group = SharedString::from(format!("session-row-{key}-{}", s.id));
+                let status = match m.model.session_status(&s.id) {
+                    Status::Idle => None,
+                    Status::Working => Some(p.accent),
+                    Status::Blocked => Some(p.warning),
+                    Status::Error => Some(p.error),
+                    Status::Done => Some(p.success),
+                };
+                let hint = hints.get(&(key.clone(), s.id.clone())).cloned();
+                let mut row = crate::style::pill(selected)
+                    .id(SharedString::from(format!("session-{key}-{}", s.id)))
+                    .group(group.clone())
+                    .h(px(30.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| this.open(k.clone(), id.clone(), window, cx)))
+                    .child(div().flex_none().size(px(7.)).rounded_full().when_some(status, |d, c| d.bg(rgb(c))))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(session_name(&s.id, &s.label)))
+                    .children(hint.map(|h| div().flex_none().text_xs().opacity(0.6).child(h)));
                 if m.conn == ConnState::Connected {
                     let (k, id) = (key.clone(), s.id.clone());
-                    button = button.action(
-                        Button::new(SharedString::from(format!("close-session-{key}-{}", s.id)))
-                            .ghost()
-                            .size(ButtonSize::Xs)
-                            .icon(IconName::X)
-                            .tooltip(t("Close session", "关闭 session"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_session(k.clone(), id.clone(), window, cx);
-                            })),
+                    row = row.child(
+                        div().flex_none().invisible().group_hover(group, |s| s.visible()).child(
+                            Button::new(SharedString::from(format!("close-session-{key}-{}", s.id)))
+                                .ghost()
+                                .size(ButtonSize::Xs)
+                                .icon(IconName::X)
+                                .tooltip(t("Close session", "关闭 session"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_session(k.clone(), id.clone(), window, cx);
+                                })),
+                        ),
                     );
                 }
-                group = group.child(button);
+                list = list.child(row);
             }
             if m.conn == ConnState::Connected {
                 let k = key.clone();
-                group = group.child(
-                    SidebarMenuButton::new(SharedString::from(format!("new-session-{key}")))
-                        .label(t("+ New session", "+ 新建 session"))
-                        .on_click(cx.listener(move |this, _, window, cx| this.new_session(k.clone(), window, cx))),
+                list = list.child(
+                    crate::style::pill(false)
+                        .id(SharedString::from(format!("new-session-{key}")))
+                        .h(px(28.))
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| this.new_session(k.clone(), window, cx)))
+                        .child(gpui_component::Icon::new(IconName::Plus).size(px(12.)))
+                        .child(t("New session", "新建 session")),
                 );
             }
-            bar = bar.child(group);
         }
-        bar
+        list
     }
 
     /// Buttons for what otherwise only has a shortcut, at the right of the tab strip.
@@ -2893,6 +2937,8 @@ impl Workspace {
         let r = p.rect;
         let focused = self.focused_block.as_deref() == Some(p.block_id.as_str());
         let bid = p.block_id.clone();
+        let st = crate::style::palette();
+        let titled = !p.floating && crate::panes::pane_titles_shown(self.layout.panes.iter().filter(|p| !p.floating).count());
         let cell = div()
             .absolute()
             .left(relative(r.x))
@@ -2900,8 +2946,12 @@ impl Workspace {
             .w(relative(r.w))
             .h(relative(r.h))
             .p(px(1.))
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .overflow_hidden()
             .border_1()
-            .border_color(if focused { rgb(crate::theme::ui().accent) } else { rgb(crate::theme::ui().border) })
+            .border_color(if focused && titled { rgb(st.ring) } else if p.floating { rgb(st.line) } else { gpui_kit::transparent_black().into() })
             .when(p.floating, |d| d.bg(rgb(crate::theme::ui().elevated)).occlude())
             // Capture phase: a program that takes the mouse stops the click in the terminal.
             .capture_any_mouse_down(cx.listener(move |this, _, _, _| {
@@ -2911,9 +2961,32 @@ impl Workspace {
                     this.send("session.focus_block", json!({"session_id": sid, "block_id": bid}));
                 }
             }));
+        let cell = if titled {
+            let caption = self
+                .shown_machine()
+                .and_then(|m| m.model.captions.get(&p.block_id).and_then(|c| c.text(m.model.home.as_deref())))
+                .unwrap_or_else(|| p.label.clone());
+            cell.child(
+                div()
+                    .flex_none()
+                    .h(px(PANE_TITLE_H))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(if focused { st.accent } else { st.muted }))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(caption),
+            )
+        } else {
+            cell
+        };
         match (p.terminal, self.panes.terminal(&p.block_id)) {
             (true, Some(term)) => {
-                let mut c = cell.child(Terminal::new(SharedString::from(format!("t-{}", p.block_id)), term));
+                let mut c = cell.child(div().flex_1().min_h_0().relative().child(Terminal::new(SharedString::from(format!("t-{}", p.block_id)), term)));
                 if let Some(bar) = self.search_bar(&p.block_id, cx) {
                     c = c.child(bar);
                 }
@@ -3009,13 +3082,13 @@ impl Workspace {
                         .gap_3()
                         .px_3()
                         .py_1()
-                        .rounded_lg()
+                        .rounded_xl()
                         .border_1()
-                        .border_color(rgb(ui.border))
+                        .border_color(rgb(crate::style::palette().line))
                         .bg(rgb(ui.elevated))
                         .text_sm()
                         .text_color(rgb(ui.text))
-                        .shadow_md()
+                        .shadow_lg()
                         .max_w(px(720.))
                         .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} — {text}", m.spec.name)))
                         .child(Button::new("banner-reconnect").flex_none().primary().size(ButtonSize::Xs).label(t("Reconnect now", "立即重连")).on_click(cx.listener(
@@ -3129,6 +3202,15 @@ impl Workspace {
         }
     }
 
+    fn panel_tint(p: Panel) -> u32 {
+        match p {
+            Panel::Sessions => crate::theme::tile::TERMINAL,
+            Panel::Files => crate::theme::tile::FILES,
+            Panel::Preview => crate::theme::tile::PREVIEW,
+            Panel::Transfers => crate::theme::tile::TRANSFERS,
+        }
+    }
+
     fn panel_icon(p: Panel) -> IconName {
         match p {
             Panel::Sessions => IconName::SquareTerminal,
@@ -3171,7 +3253,7 @@ impl Workspace {
         match p {
             Panel::Sessions => {
                 let ui = crate::theme::ui();
-                div().size_full().overflow_hidden().child(self.render_sidebar(cx).bg(rgb(ui.panel)).border_0()).into_any_element()
+                div().size_full().overflow_hidden().bg(rgb(ui.panel)).child(self.render_sidebar(cx)).into_any_element()
             }
             Panel::Files => self.files.clone().into_any_element(),
             Panel::Preview if self.preview.read(cx).is_empty() => div()
@@ -3204,10 +3286,9 @@ impl Workspace {
             .px_2()
             .flex()
             .items_center()
-            .gap_1()
-            .border_b_1()
-            .border_color(rgb(ui.border))
+            .gap_1p5()
             .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(ui.muted))
             .cursor_grab()
             .on_mouse_down(
@@ -3219,7 +3300,7 @@ impl Workspace {
                     cx.notify();
                 }),
             )
-            .child(gpui_component::Icon::new(Self::panel_icon(p)).size_3())
+            .child(crate::style::tile(Self::panel_icon(p), Self::panel_tint(p), 16.))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(Self::panel_name(p)))
             .child(
                 div()
@@ -3375,7 +3456,7 @@ impl Workspace {
             .items_center()
             .gap_0p5()
             .border_t_1()
-            .border_color(rgb(ui.border))
+            .border_color(rgb(crate::style::palette().line))
             .bg(rgb(ui.panel))
             .text_xs()
             .text_color(rgb(ui.muted));
@@ -3624,7 +3705,7 @@ impl Render for Workspace {
                     .h(px(40.))
                     .flex()
                     .items_center()
-                    .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).renamable(true).confirm_close(true).addable(true)))
+                    .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).pill(true).renamable(true).confirm_close(true).addable(true)))
                     .child(self.render_toolbar(cx)),
             )
             .child(self.render_panes(cx))

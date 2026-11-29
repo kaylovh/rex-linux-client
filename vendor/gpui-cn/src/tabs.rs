@@ -1,3 +1,5 @@
+//! Local change (rexa-desktop): `Tabs::pill`, rounded tabs with no outline or hairline.
+//!
 //! A browser-style tab strip: a bar of tabs whose selected tab merges into
 //! the content below it, with a close control, a new-tab control, and
 //! scroll controls when the tabs overflow.
@@ -533,6 +535,7 @@ pub struct Tabs {
     leading: Pixels,
     renamable: bool,
     context_menu: Option<(Entity<MenuState>, TabMenu)>,
+    pill: bool,
 }
 
 type AddTrigger = Box<dyn FnOnce(Button) -> AnyElement>;
@@ -554,7 +557,16 @@ impl Tabs {
             leading: px(0.),
             renamable: false,
             context_menu: None,
+            pill: false,
         }
+    }
+
+    /// Draws each tab as a rounded pill, filled when selected, with no
+    /// outline, shoulders, separators or hairline under the strip. Off by
+    /// default.
+    pub fn pill(mut self, pill: bool) -> Self {
+        self.pill = pill;
+        self
     }
 
     /// Whether a double click on a tab turns its label into a text field
@@ -746,7 +758,11 @@ fn hairline(look: &Look) -> impl IntoElement {
 
 impl RenderOnce for Tabs {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let look = Look::of(cx.theme());
+        let pill = self.pill;
+        let mut look = Look::of(cx.theme());
+        if pill {
+            look.outline = look.outline.opacity(0.);
+        }
         let strip: Arc<ElementId> = Arc::new(self.id.clone());
         let child = |name: &'static str| ElementId::NamedChild(strip.clone(), name.into());
         let state = self.state;
@@ -859,7 +875,7 @@ impl RenderOnce for Tabs {
             };
             let part = |name: &'static str| ElementId::NamedChild(tab_id.clone(), name.into());
             let group = tab.id.clone();
-            let separator = live && separator_after(index, selected_index, len);
+            let separator = !pill && live && separator_after(index, selected_index, len);
             let gutter = if separator { look.gutter } else { px(0.) };
             // A shoulder is a circle two shoulders wide, clipped to the
             // shoulder's square at the corner: its ring is the outline's
@@ -886,7 +902,11 @@ impl RenderOnce for Tabs {
             }
             .opacity(selection);
             let hairline_color = look.outline.opacity(1. - selection);
-            let hover_color = look.hover.opacity(hover);
+            let hover_color = if pill {
+                look.hover.opacity(hover.max(selection))
+            } else {
+                look.hover.opacity(hover)
+            };
             let shoulder = |side_left: bool| {
                 div()
                     .absolute()
@@ -1024,33 +1044,48 @@ impl RenderOnce for Tabs {
                         .bottom_0()
                         .left_0()
                         .right_0()
-                        .child(shoulder(true))
-                        .child(shoulder(false))
-                        // The arc's ring sits one pixel inside its circle,
-                        // so the sides sit one pixel in to meet it.
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom(look.shoulder)
-                                .left(look.shoulder - px(1.))
-                                .right(look.shoulder + gutter - px(1.))
-                                .rounded_t(look.radius)
-                                .border_1()
-                                .border_b_0()
-                                .border_color(outline_color),
-                        )
+                        .when(!pill, |this| {
+                            this.child(shoulder(true))
+                                .child(shoulder(false))
+                                // The arc's ring sits one pixel inside its circle,
+                                // so the sides sit one pixel in to meet it.
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom(look.shoulder)
+                                        .left(look.shoulder - px(1.))
+                                        .right(look.shoulder + gutter - px(1.))
+                                        .rounded_t(look.radius)
+                                        .border_1()
+                                        .border_b_0()
+                                        .border_color(outline_color),
+                                )
+                        })
                         .child(
                             h_flex()
                                 .id(label_id)
                                 .test_support()
                                 .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(look.shoulder)
-                                .right(look.shoulder + gutter)
+                                .map(|this| {
+                                    if pill {
+                                        this.top(px(2.))
+                                            .bottom(px(6.))
+                                            .left(px(2.))
+                                            .right(px(2.))
+                                            .rounded_md()
+                                            .when(selected && focus_visible, |this| {
+                                                this.border_1().border_color(look.ring)
+                                            })
+                                    } else {
+                                        this.top_0()
+                                            .bottom_0()
+                                            .left(look.shoulder)
+                                            .right(look.shoulder + gutter)
+                                            .rounded_t(look.radius)
+                                    }
+                                })
                                 .min_w_0()
-                                .rounded_t(look.radius)
                                 .overflow_hidden()
                                 .bg(hover_color)
                                 .px_2()

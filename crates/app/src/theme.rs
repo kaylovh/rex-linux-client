@@ -58,6 +58,9 @@ pub mod tile {
     pub const SHORTCUTS: Rgb = 0x636366;
     /// A machine in the Remote Hosts list.
     pub const HOST: Rgb = 0x64748b;
+    pub const FILES: Rgb = 0x3b82f6;
+    pub const PREVIEW: Rgb = 0x0ea5e9;
+    pub const TRANSFERS: Rgb = 0x10b981;
 }
 
 /// The theme used when none is chosen or the chosen one is gone.
