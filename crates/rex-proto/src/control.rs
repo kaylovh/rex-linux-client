@@ -80,6 +80,22 @@ pub fn slept(mono: Duration, wall: Option<Duration>, tick: Duration) -> bool {
     wall.is_some_and(|w| w > mono + tick.max(Duration::from_secs(3)))
 }
 
+/// What a probe that got no answer means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Maybe only slow: say so and ask again at once.
+    Suspect,
+    /// Dead: drop it (and the shared ssh connection under it).
+    Drop,
+}
+
+/// A missed probe drops the connection when the one before it was missed too, or when the
+/// machine has just woken (after sleep the ssh connection is almost surely gone). Otherwise it
+/// is only suspect, so one slow answer doesn't end transfers sharing the ssh connection.
+pub fn verdict(suspect_before: bool, woke: bool) -> Verdict {
+    if suspect_before || woke { Verdict::Drop } else { Verdict::Suspect }
+}
+
 type Reply = Result<Value, CallError>;
 
 pub struct Control {
@@ -103,6 +119,8 @@ pub struct Control {
     generation: AtomicU64,
     /// Reconnect at once instead of waiting out the backoff.
     hurry: AtomicBool,
+    /// The last probe got no answer (see [`verdict`]).
+    suspect: AtomicBool,
     liveness: Liveness,
 }
 
@@ -172,6 +190,7 @@ impl Control {
             up: AtomicBool::new(true),
             generation: AtomicU64::new(0),
             hurry: AtomicBool::new(false),
+            suspect: AtomicBool::new(false),
             liveness,
         });
         let c = ctl.clone();
@@ -207,7 +226,8 @@ impl Control {
             return;
         }
         let quiet = self.last_rx.lock().unwrap().elapsed() >= self.liveness.idle;
-        if !woke && !quiet {
+        let suspect = self.suspect.load(Ordering::Acquire);
+        if !woke && !quiet && !suspect {
             return;
         }
         let generation = self.generation.load(Ordering::Acquire);
@@ -215,7 +235,17 @@ impl Control {
             && self.generation.load(Ordering::Acquire) == generation
             && !self.closing.load(Ordering::Acquire)
         {
-            self.drop_dead();
+            match verdict(self.suspect.load(Ordering::Acquire), woke) {
+                Verdict::Suspect => {
+                    if !self.suspect.swap(true, Ordering::AcqRel) {
+                        self.emit(json!({"type": "rexa_unresponsive"}));
+                    }
+                }
+                Verdict::Drop => {
+                    self.suspect.store(false, Ordering::Release);
+                    self.drop_dead();
+                }
+            }
         }
     }
 
@@ -260,7 +290,8 @@ impl Control {
 
     /// Pushed events (the `payload` of each event message: `{"type": name, "payload": ...}`;
     /// session events also carry `session_id`),
-    /// plus `rexa_reconnecting`, `rexa_reconnected` and `rexa_disconnected`.
+    /// plus `rexa_unresponsive` / `rexa_responsive` (a probe went unanswered / traffic is back),
+    /// `rexa_reconnecting`, `rexa_reconnected` and `rexa_disconnected`.
     pub fn events(&self) -> async_channel::Receiver<Value> {
         self.events_rx.clone()
     }
@@ -328,6 +359,9 @@ impl Control {
                 Ok(Message::Close { .. }) | Err(_) => return,
             };
             *self.last_rx.lock().unwrap() = Instant::now();
+            if self.suspect.swap(false, Ordering::AcqRel) {
+                self.emit(json!({"type": "rexa_responsive"}));
+            }
             let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
             match v["type"].as_str() {
                 Some("response") => {
@@ -383,6 +417,7 @@ impl Control {
             *self.client_id.lock().unwrap() = w.client_id;
             *self.last_rx.lock().unwrap() = Instant::now();
             self.generation.fetch_add(1, Ordering::AcqRel);
+            self.suspect.store(false, Ordering::Release);
             self.up.store(true, Ordering::Release);
             self.emit(json!({"type": "rexa_reconnected", "resumed": w.resumed && !changed}));
             return Some(w.reader);
@@ -424,6 +459,13 @@ fn flatten_event(ev: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_miss_drops() {
+        assert_eq!(verdict(false, false), Verdict::Suspect);
+        assert_eq!(verdict(true, false), Verdict::Drop);
+        assert_eq!(verdict(false, true), Verdict::Drop);
+    }
 
     #[test]
     fn sleep_shows_as_a_wall_clock_jump() {

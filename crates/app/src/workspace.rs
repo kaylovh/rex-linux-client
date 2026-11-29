@@ -144,6 +144,8 @@ struct Machine {
     control: Option<Arc<Control>>,
     model: SessionModel,
     conn: ConnState,
+    /// Its last liveness probe went unanswered (it may be gone).
+    unresponsive: bool,
     /// What its server said about itself, and its Rex hosts (not loaded for a host).
     host_id: Option<String>,
     hosts: Vec<HostEntry>,
@@ -152,7 +154,7 @@ struct Machine {
 
 impl Machine {
     fn new(spec: MachineSpec) -> Self {
-        Machine { spec, control: None, model: SessionModel::default(), conn: ConnState::Connecting, host_id: None, hosts: Vec::new(), tasks: Vec::new() }
+        Machine { spec, control: None, model: SessionModel::default(), conn: ConnState::Connecting, unresponsive: false, host_id: None, hosts: Vec::new(), tasks: Vec::new() }
     }
 }
 
@@ -509,7 +511,7 @@ impl Workspace {
     fn reconnect_machine(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.machine(&key) else { return };
         match (&m.conn, m.control.clone()) {
-            (ConnState::Reconnecting, Some(c)) => {
+            (ConnState::Reconnecting, Some(c)) | (ConnState::Connected, Some(c)) if m.conn != ConnState::Connected || m.unresponsive => {
                 cx.background_spawn(async move { c.reconnect_now() }).detach();
             }
             (ConnState::Connecting, _) => {}
@@ -1160,8 +1162,14 @@ impl Workspace {
         let shown = self.shown.as_deref() == Some(key);
         let Some(m) = self.machine_mut(key) else { return };
         match ev["type"].as_str() {
-            Some("rexa_reconnecting") => m.conn = ConnState::Reconnecting,
+            Some("rexa_unresponsive") => m.unresponsive = true,
+            Some("rexa_responsive") => m.unresponsive = false,
+            Some("rexa_reconnecting") => {
+                m.unresponsive = false;
+                m.conn = ConnState::Reconnecting;
+            }
             Some("rexa_reconnected") => {
+                m.unresponsive = false;
                 m.conn = ConnState::Connected;
                 if ev["resumed"] != true
                     && m.spec.parent.is_none()
@@ -2763,7 +2771,7 @@ impl Workspace {
                 .filter(|p| !p.spec.local)
                 .map(|p| format!(" ({} {})", t("via", "经"), p.spec.name))
                 .unwrap_or_default();
-            let mut group = SidebarGroup::new().id(SharedString::from(format!("machine-{key}"))).label(match m.conn.text() {
+            let mut group = SidebarGroup::new().id(SharedString::from(format!("machine-{key}"))).label(match m.conn.status(m.unresponsive) {
                 Some(s) => format!("{}{via} · {s}", m.spec.name),
                 None => format!("{}{via}", m.spec.name),
             });
@@ -2776,7 +2784,7 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| this.open_server_info(k.clone(), window, cx))),
                 );
             }
-            if matches!(m.conn, ConnState::Failed(_) | ConnState::Reconnecting) {
+            if matches!(m.conn, ConnState::Failed(_) | ConnState::Reconnecting) || m.unresponsive {
                 let k = key.clone();
                 group = group.child(
                     SidebarMenuButton::new(SharedString::from(format!("retry-{key}")))
@@ -3559,7 +3567,7 @@ impl Render for Workspace {
         .absolute()
         .size_full();
         let prefix = self.prefix.then(|| t("Ctrl-b … (press a key: c new tab, % split, z zoom, : palette)", "Ctrl-b …(再按一个键:c 新 tab、% 分屏、z 放大、: 命令面板)"));
-        let conn = self.shown_machine().and_then(|m| m.conn.text().map(|s| format!("{}: {s}", m.spec.name)));
+        let conn = self.shown_machine().and_then(|m| m.conn.status(m.unresponsive).map(|s| format!("{}: {s}", m.spec.name)));
         let status = status_line(prefix, self.banner.as_deref(), conn.as_deref(), &self.notices);
         let ui = crate::theme::ui();
         let center = div()

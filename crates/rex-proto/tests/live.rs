@@ -86,7 +86,11 @@ fn a_frozen_connection_is_noticed_and_replaced() {
     let rx = ctl.events();
     let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
     assert!(std::process::Command::new("kill").args(["-STOP", &pid]).status().unwrap().success());
-    next_event(&rx, "rexa_reconnecting", Duration::from_secs(6)).expect("a frozen connection was not noticed");
+    let frozen = std::time::Instant::now();
+    next_event(&rx, "rexa_unresponsive", Duration::from_secs(5)).expect("a frozen connection was not noticed");
+    // One missed probe only marks it; the second drops it.
+    next_event(&rx, "rexa_reconnecting", Duration::from_secs(6)).expect("a frozen connection was not dropped");
+    assert!(frozen.elapsed() >= 2 * fast.probe, "dropped after one missed probe");
     let _ = std::process::Command::new("kill").args(["-KILL", &pid]).status();
     next_event(&rx, "rexa_reconnected", Duration::from_secs(10)).expect("no rexa_reconnected");
     assert!(ctl.is_up());
@@ -96,6 +100,42 @@ fn a_frozen_connection_is_noticed_and_replaced() {
     next_event(&rx, "rexa_reconnecting", Duration::from_secs(3)).expect("reconnect_now did not drop");
     next_event(&rx, "rexa_reconnected", Duration::from_secs(5)).expect("reconnect_now did not reconnect");
     ctl.close();
+    let _ = std::fs::remove_file(&pidfile);
+}
+
+#[test]
+fn a_brief_stall_is_only_suspect() {
+    use rex_proto::control::Liveness;
+    use rex_proto::transport::Endpoint;
+    let Some(srv) = TestServer::start() else { return };
+    let pidfile = std::env::temp_dir().join(format!("rexa-desktop-stall-{}.pid", std::process::id()));
+    let cmd = format!(
+        "cmd:sh -c 'echo $$ > {}; exec rex --server {} __internal dial-stdio'",
+        pidfile.display(),
+        srv.address()
+    );
+    let ep = Endpoint::parse(&cmd).unwrap();
+    let fast = Liveness { tick: Duration::from_millis(200), idle: Duration::from_secs(1), probe: Duration::from_secs(2) };
+    let ctl = Control::connect_with(ep, "rexa-desktop-test", fast).unwrap();
+    let rx = ctl.events();
+    let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+    assert!(std::process::Command::new("kill").args(["-STOP", &pid]).status().unwrap().success());
+    next_event(&rx, "rexa_unresponsive", Duration::from_secs(6)).expect("the stall was not noticed");
+    assert!(std::process::Command::new("kill").args(["-CONT", &pid]).status().unwrap().success());
+    // The pending probe gets its answer: the connection is fine again, and stays up.
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut responsive = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(ev) = rx.try_recv() {
+            assert_ne!(ev["type"], "rexa_reconnecting", "a brief stall dropped the connection");
+            responsive |= ev["type"] == "rexa_responsive";
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(responsive, "no rexa_responsive after the stall");
+    assert!(ctl.is_up());
+    ctl.close();
+    let _ = std::process::Command::new("kill").args(["-KILL", &pid]).status();
     let _ = std::fs::remove_file(&pidfile);
 }
 

@@ -99,6 +99,17 @@ impl ConnState {
     }
 }
 
+impl ConnState {
+    /// What the sidebar says, with a connection whose last probe went unanswered shown as
+    /// such (it is up but may be gone).
+    pub fn status(&self, unresponsive: bool) -> Option<String> {
+        match self {
+            ConnState::Connected if unresponsive => Some(t("not responding…", "无响应…").into()),
+            _ => self.text(),
+        }
+    }
+}
+
 impl MachineError {
     pub fn text(&self) -> String {
         match self {
@@ -177,6 +188,15 @@ pub fn status_line(prefix: Option<&str>, banner: Option<&str>, conn: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unresponsive_shows_in_status() {
+        assert_eq!(ConnState::Connected.status(false), None);
+        let s = ConnState::Connected.status(true).unwrap();
+        assert!(s.contains("responding") || s.contains("无响应"), "{s}");
+        // Reconnecting says so, whatever the last probe did.
+        assert_eq!(ConnState::Reconnecting.status(true), ConnState::Reconnecting.text());
+    }
 
     fn mc(name: &str, ep: &str) -> MachineConfig {
         MachineConfig { name: name.into(), endpoint: ep.into() }
