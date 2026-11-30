@@ -6,6 +6,7 @@
 
 mod chrome;
 mod config;
+mod confirm;
 #[cfg(any(target_os = "linux", test))]
 mod desktop;
 mod dock;
@@ -136,6 +137,7 @@ fn main() {
         gpui_kit::init(cx);
         gpui_cn::init(cx);
         fonts::register(cx);
+        confirm::install(cx);
         theme::apply(theme::find(&themes, init.as_ref().and_then(|i| i.settings.theme.as_deref())), cx);
         cx.bind_keys(default_key_bindings());
         cx.on_window_closed(|cx, _| {

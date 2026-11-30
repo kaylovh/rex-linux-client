@@ -27,5 +27,7 @@ Local changes (each changed file says so at its top):
   `set_chord_pending`, a control character is never a key's text; `ime.rs`
   `accepts_text_input` follows them (printable keys there go to the input method first).
 - `src/tabs.rs`: the window-drag room's double click follows the system setting on macOS.
+- `src/theme/config.rs`, `src/theme/tokens.rs`: `ThemeConfig::floating` (`FloatingColors`) and
+  `ThemeConfig::primary`, which win over the derived menu, dialog, tooltip and primary button colors.
 - `tests/terminal_rex.rs` (new) and its `[[test]]` entry in `Cargo.toml`; the
   `resolver` line is removed from `Cargo.toml` (the workspace sets it).

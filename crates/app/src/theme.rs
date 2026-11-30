@@ -215,6 +215,22 @@ fn hex(c: Rgb) -> String {
     format!("#{c:06x}")
 }
 
+/// gpui-cn's colors for `t`: its menus, dialogs and tooltips float on the theme's `elevated`.
+fn components(t: &AppTheme) -> gpui_cn::ThemeConfig {
+    let ui = t.ui;
+    let p = crate::style::palette_of(t);
+    let mut cfg = if t.dark { gpui_cn::ThemeConfig::dark() } else { gpui_cn::ThemeConfig::light() };
+    cfg.surface = hsla(ui.background);
+    cfg.ink = hsla(ui.text);
+    cfg.accent = hsla(ui.accent);
+    cfg.semantic.success = hsla(ui.success);
+    cfg.semantic.destructive = hsla(ui.error);
+    cfg.semantic.warning = hsla(ui.warning);
+    cfg.floating = Some(gpui_cn::FloatingColors { surface: hsla(p.card), hover: hsla(p.card_hover), line: hsla(p.line) });
+    cfg.primary = Some((hsla(p.selected_bg), hsla(p.selected_fg)));
+    cfg
+}
+
 /// Makes `t` the theme of every part of the window: gpui-cn's components (sidebar, tabs,
 /// dialogs), gpui-component's (editor, inputs) and the app's own drawing. Terminals take
 /// [`terminal_colors`] from their owner.
@@ -224,14 +240,8 @@ pub fn apply(t: &AppTheme, cx: &mut gpui_kit::App) {
     }
     let ui = t.ui;
     let dark = t.dark;
+    let cfg = components(t);
     gpui_cn::Theme::update(cx, |th| {
-        let mut cfg = if dark { gpui_cn::ThemeConfig::dark() } else { gpui_cn::ThemeConfig::light() };
-        cfg.surface = hsla(ui.background);
-        cfg.ink = hsla(ui.text);
-        cfg.accent = hsla(ui.accent);
-        cfg.semantic.success = hsla(ui.success);
-        cfg.semantic.destructive = hsla(ui.error);
-        cfg.semantic.warning = hsla(ui.warning);
         if dark {
             th.dark = cfg;
             th.mode = gpui_cn::ThemeMode::Dark;
@@ -431,6 +441,17 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("color.json") && e.contains("blue")));
         // A missing folder is no error.
         assert_eq!(load_dir(&d.join("nope"), &builtin()), (vec![], vec![]));
+    }
+
+    #[test]
+    fn what_floats_is_the_themes() {
+        for t in builtin() {
+            let cfg = components(&t);
+            let f = cfg.floating.expect("floating colors");
+            assert_eq!(f.surface, hsla(t.ui.elevated), "{}", t.name);
+            assert_ne!(f.hover, f.surface, "{}: a menu's row under the pointer is invisible", t.name);
+            assert_eq!(cfg.primary.map(|p| p.0), Some(hsla(t.ui.accent)), "{}", t.name);
+        }
     }
 
     #[test]

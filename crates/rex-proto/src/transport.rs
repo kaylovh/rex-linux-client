@@ -156,6 +156,11 @@ impl Endpoint {
         {
             return ep;
         }
+        Self::platform_default()
+    }
+
+    /// The socket of the user's own server on this computer.
+    fn platform_default() -> Endpoint {
         if cfg!(target_os = "macos") {
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
             return Endpoint::Unix(home.join("Library/Application Support/rex/server.sock"));
@@ -163,6 +168,12 @@ impl Endpoint {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
         Endpoint::Unix(PathBuf::from(format!("/run/user/{uid}/rex/server.sock")))
+    }
+
+    /// Whether this is the user's own server on this computer, which
+    /// [`crate::local_server::start`] starts.
+    pub fn is_platform_default(&self) -> bool {
+        *self == Self::platform_default()
     }
 
     /// Ends the shared ssh connection (ControlMaster) this address goes through, if it has
@@ -427,6 +438,13 @@ mod tests {
         assert_eq!(Endpoint::parse("/tmp/x.sock").unwrap().shared_exit_argv(), None);
         // Nothing to do, and it returns.
         Endpoint::parse("unix:///tmp/x.sock").unwrap().drop_shared();
+    }
+
+    #[test]
+    fn only_the_default_socket_is_the_users_own_server() {
+        assert!(Endpoint::platform_default().is_platform_default());
+        assert!(!Endpoint::parse("unix:///tmp/other.sock").unwrap().is_platform_default());
+        assert!(!Endpoint::parse("ssh://box").unwrap().is_platform_default());
     }
 
     #[test]

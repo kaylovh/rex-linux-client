@@ -2,8 +2,10 @@
 
 mod attach;
 pub mod keys;
+mod upload;
 
 pub use attach::{AttachError, Attached, BlockRef, attach, is_transient, recover};
+pub use upload::upload;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

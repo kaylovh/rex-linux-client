@@ -689,6 +689,7 @@ impl ThemeTokens {
         // with the label a step short of the surface (#dfdfdf on #2d2d2d).
         let primary = mix(ink, surface, 0.12);
         let primary_foreground = mix(surface, ink, 0.11);
+        let (primary, primary_foreground) = config.primary.unwrap_or((primary, primary_foreground));
         // The sidebar in the reference app is #222222 beside #181818 on dark, the same
         // step as the soft fill, and #fdfdfd beside #ffffff on light. Its
         // rows and hairline step from the sidebar, not from the window, so
@@ -723,11 +724,21 @@ impl ThemeTokens {
                 .unwrap_or(darker)
         };
         let tint = |color: Hsla| mix(surface, color, if dark { 0.1667 } else { 0.111 } * c);
-        let popover = if dark { toward_ink(0.109) } else { surface };
+        let floating = config.floating;
+        let popover = match floating {
+            Some(f) => f.surface,
+            None if dark => toward_ink(0.109),
+            None => surface,
+        };
         let popover_step = |amount: f32| mix(popover, ink, amount);
         let popover_border = if dark { popover_step(0.13) } else { border };
+        let popover_border = floating.map_or(popover_border, |f| f.line);
         let popover_accent = popover_step(if dark { 0.09 } else { 0.033 });
+        let popover_accent = floating.map_or(popover_accent, |f| f.hover);
         let popover_separator = if dark { popover_step(0.095) } else { border };
+        let popover_separator = floating.map_or(popover_separator, |f| f.line);
+        let (tooltip, tooltip_foreground) =
+            floating.map_or((tooltip, tooltip_foreground), |f| (f.surface, ink));
         let popover_muted_foreground = mix(ink, popover, if dark { 0.32 } else { 0.38 });
         let select_indicator = mix(ink, popover, if dark { 0.227 } else { 0.38 });
         let select_trigger = if dark { toward_ink(0.09) } else { surface };
@@ -1272,6 +1283,26 @@ mod tests {
         assert!(lightness(light.switch_track_off) < lightness(light.background()));
         assert_eq!(to_hex(light.focus_ring()), "#339cff80");
         assert_eq!(light.focus_ring().a, 0.5);
+    }
+
+    #[test]
+    fn floating_and_primary_colors_win_over_the_derived_ones() {
+        let mut config = ThemeConfig::dark();
+        let floating = crate::theme::FloatingColors {
+            surface: hex("#102030"),
+            hover: hex("#203040"),
+            line: hex("#304050"),
+        };
+        config.floating = Some(floating);
+        config.primary = Some((hex("#7fd8c4"), hex("#000000")));
+        let tokens = ThemeTokens::derive(&config, ThemeAppearance::Dark, metrics());
+        assert_eq!(tokens.popover, floating.surface);
+        assert_eq!(tokens.popover_accent, floating.hover);
+        assert_eq!(tokens.popover_border, floating.line);
+        assert_eq!(tokens.popover_separator, floating.line);
+        assert_eq!(tokens.tooltip, floating.surface);
+        assert_eq!(to_hex(tokens.primary()), "#7fd8c4");
+        assert_eq!(to_hex(tokens.primary_foreground()), "#000000");
     }
 
     #[test]

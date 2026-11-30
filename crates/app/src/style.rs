@@ -24,6 +24,8 @@ pub struct Palette {
     pub selected_fg: u32,
     /// A row under the pointer.
     pub hover_bg: u32,
+    /// A row under the pointer in a menu or a dialog: told apart from the card in every theme.
+    pub card_hover: u32,
     /// The ring round the focused pane.
     pub ring: u32,
     /// The one surface the main window's bars, docks and terminals sit on.
@@ -55,6 +57,7 @@ pub fn palette_of(th: &crate::theme::AppTheme) -> Palette {
         selected_bg: u.accent,
         selected_fg: readable_on(u.accent),
         hover_bg: blend(u.background, u.text, 0.06),
+        card_hover: blend(u.elevated, u.text, 0.1),
         ring: blend(u.background, u.accent, 0.6),
         chrome: th.terminal.background,
         hairline: blend(th.terminal.background, u.text, if th.dark { 0.12 } else { 0.14 }),
@@ -96,6 +99,12 @@ pub fn section(title: impl Into<SharedString>) -> Div {
 pub fn card() -> Div {
     let p = palette();
     div().flex().flex_col().rounded_xl().bg(rgb(p.card)).border_1().border_color(rgb(p.line))
+}
+
+/// What floats over the window (menus, confirmations): the card with a shadow.
+pub fn floating() -> Div {
+    let p = palette();
+    card().text_color(rgb(p.text)).shadow_lg()
 }
 
 pub fn divider() -> Div {

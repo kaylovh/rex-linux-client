@@ -9,7 +9,7 @@ mod scope;
 mod tokens;
 
 pub use color::{contrast_ratio, hex, lightness, mix, to_hex, try_hex};
-pub use config::{SemanticColors, ThemeConfig, ThemeFonts};
+pub use config::{FloatingColors, SemanticColors, ThemeConfig, ThemeFonts};
 pub use motion::MotionTokens;
 pub use scope::ThemeScope;
 pub use tokens::{MetricTokens, ThemeTokens};

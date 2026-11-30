@@ -1,3 +1,5 @@
+//! Local change (rexa-desktop): `ThemeConfig::floating` and `ThemeConfig::primary`.
+
 use gpui_kit::{Hsla, SharedString};
 
 use super::color::hex;
@@ -22,6 +24,21 @@ pub struct ThemeConfig {
     pub fonts: ThemeFonts,
     /// Colors that carry a meaning of their own.
     pub semantic: SemanticColors,
+    /// What menus, dialogs and tooltips are drawn in. `None` derives it from the surface.
+    pub floating: Option<FloatingColors>,
+    /// The primary button's fill and the text on it. `None` derives both from the ink.
+    pub primary: Option<(Hsla, Hsla)>,
+}
+
+/// The colors of what floats over the window: menus, dialogs, tooltips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatingColors {
+    /// The fill.
+    pub surface: Hsla,
+    /// A row under the pointer or the keyboard.
+    pub hover: Hsla,
+    /// The outline, and the lines inside.
+    pub line: Hsla,
 }
 
 /// Font families for a theme. `None` means the platform default.
@@ -81,6 +98,8 @@ impl ThemeConfig {
             contrast: 45,
             fonts: ThemeFonts::default(),
             semantic: SemanticColors::light(),
+            floating: None,
+            primary: None,
         }
     }
 
@@ -95,6 +114,8 @@ impl ThemeConfig {
             contrast: 60,
             fonts: ThemeFonts::default(),
             semantic: SemanticColors::dark(),
+            floating: None,
+            primary: None,
         }
     }
 }

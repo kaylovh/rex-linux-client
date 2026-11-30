@@ -1,6 +1,7 @@
 //! Which machines the window shows: this computer and the ones in the settings, or only the
 //! one given with -S; and where to start.
 
+use rex_proto::local_server::StartError;
 use rex_proto::transport::Endpoint;
 
 use rex_client::model::SessionInfo;
@@ -124,6 +125,36 @@ impl MachineError {
     }
 }
 
+/// The button under a machine that isn't connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Nothing,
+    Reconnect,
+    /// Start this computer's own server.
+    Start,
+    /// It is being started.
+    Starting,
+}
+
+/// `no_server`: this is the user's own server on this computer, and nothing listens there.
+pub fn offer(conn: &ConnState, unresponsive: bool, no_server: bool, starting: bool) -> Offer {
+    match conn {
+        ConnState::Failed(_) | ConnState::Reconnecting if starting => Offer::Starting,
+        ConnState::Failed(_) | ConnState::Reconnecting if no_server => Offer::Start,
+        ConnState::Failed(_) | ConnState::Reconnecting => Offer::Reconnect,
+        ConnState::Connected if unresponsive => Offer::Reconnect,
+        ConnState::Connected | ConnState::Connecting => Offer::Nothing,
+    }
+}
+
+pub fn start_error_text(e: &StartError) -> String {
+    match e {
+        StartError::NoRex => t("can't start: rex is not installed on this computer", "无法启动:本机未安装 rex").into(),
+        StartError::Failed(why) => format!("{}{why}", t("can't start: ", "启动失败:")),
+        StartError::Timeout => t("can't start: it took too long", "启动失败:等待超时").into(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartChoice {
     Open(String),
@@ -188,6 +219,27 @@ pub fn status_line(prefix: Option<&str>, banner: Option<&str>, conn: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_is_offered_only_without_a_server() {
+        let failed = ConnState::Failed("x".into());
+        for c in [&failed, &ConnState::Reconnecting] {
+            assert_eq!(offer(c, false, true, false), Offer::Start);
+            assert_eq!(offer(c, false, true, true), Offer::Starting);
+            assert_eq!(offer(c, false, false, false), Offer::Reconnect);
+        }
+        // It came back by itself while being started, or is being connected to.
+        assert_eq!(offer(&ConnState::Connected, false, false, true), Offer::Nothing);
+        assert_eq!(offer(&ConnState::Connecting, false, true, false), Offer::Nothing);
+        assert_eq!(offer(&ConnState::Connected, true, false, false), Offer::Reconnect);
+    }
+
+    #[test]
+    fn start_errors_say_why() {
+        assert!(start_error_text(&StartError::Failed("no room".into())).ends_with("no room"));
+        assert!(start_error_text(&StartError::NoRex).contains("rex"));
+        assert!(!start_error_text(&StartError::Timeout).is_empty());
+    }
 
     #[test]
     fn unresponsive_shows_in_status() {
