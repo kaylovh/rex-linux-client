@@ -26,6 +26,11 @@ pub struct Palette {
     pub hover_bg: u32,
     /// A row under the pointer in a menu or a dialog: told apart from the card in every theme.
     pub card_hover: u32,
+    /// The session chip's fill, its fill under the pointer and its outline: tinted with the
+    /// accent, so it doesn't look like one of the tabs beside it.
+    pub chip: u32,
+    pub chip_hover: u32,
+    pub chip_line: u32,
     /// The ring round the focused pane.
     pub ring: u32,
     /// The one surface the main window's bars, docks and terminals sit on.
@@ -58,6 +63,9 @@ pub fn palette_of(th: &crate::theme::AppTheme) -> Palette {
         selected_fg: readable_on(u.accent),
         hover_bg: blend(u.background, u.text, 0.06),
         card_hover: blend(u.elevated, u.text, 0.1),
+        chip: blend(th.terminal.background, u.accent, 0.22),
+        chip_hover: blend(th.terminal.background, u.accent, 0.34),
+        chip_line: blend(th.terminal.background, u.accent, 0.6),
         ring: blend(u.background, u.accent, 0.6),
         chrome: th.terminal.background,
         hairline: blend(th.terminal.background, u.text, if th.dark { 0.12 } else { 0.14 }),

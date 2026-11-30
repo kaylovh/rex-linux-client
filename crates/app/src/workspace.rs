@@ -2080,6 +2080,8 @@ impl Workspace {
             ),
             None => (t("No session", "无 session").into(), String::new()),
         };
+        let local = self.shown_machine().is_none_or(|m| m.spec.local);
+        let (icon, tint) = if local { (IconName::SquareTerminal, crate::theme::tile::TERMINAL) } else { (IconName::Globe, crate::theme::tile::HOSTS) };
         let bounds = self.chip_bounds.clone();
         let open = matches!(self.modal, Modal::Switcher { .. });
         let tip = match self.keymap.hint(Action::SessionSwitcher) {
@@ -2092,16 +2094,17 @@ impl Workspace {
             .relative()
             .ml_2()
             .h(px(28.))
-            .max_w(px(260.))
-            .px_2p5()
+            .max_w(px(300.))
+            .pl_1p5()
+            .pr_2()
             .flex()
             .items_center()
             .gap_1p5()
             .rounded_md()
             .border_1()
-            .border_color(rgb(p.line))
-            .when(open, |d| d.bg(rgb(p.hover_bg)))
-            .hover(move |s| s.bg(rgb(p.hover_bg)))
+            .border_color(rgb(p.chip_line))
+            .bg(rgb(if open { p.chip_hover } else { p.chip }))
+            .hover(move |s| s.bg(rgb(p.chip_hover)))
             .cursor_pointer()
             .text_sm()
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
@@ -2114,9 +2117,10 @@ impl Workspace {
                 }
             }))
             .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
-            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(rgb(p.text)).child(session))
-            .when(!machine.is_empty(), |d| d.child(div().flex_none().text_xs().text_color(rgb(p.muted)).child(format!("/ {machine}"))))
-            .child(gpui_component::Icon::new(IconName::ChevronDown).size(px(12.)).text_color(rgb(p.muted)))
+            .child(crate::style::tile(icon, tint, 18.))
+            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(rgb(p.text)).child(session))
+            .when(!machine.is_empty(), |d| d.child(div().flex_none().text_xs().text_color(rgb(p.text)).opacity(0.7).child(format!("/ {machine}"))))
+            .child(gpui_component::Icon::new(IconName::ChevronsUpDown).size(px(14.)).text_color(rgb(p.text)))
     }
 
     /// The switcher popover, under the chip, over a backdrop that closes it.
@@ -3942,6 +3946,8 @@ impl Workspace {
             .when(b.leading_inset > 0.0 && !window.is_fullscreen(), |d| d.pl(px(b.leading_inset)))
             .when(b.draw, |d| d.child(self.render_window_buttons(cx)))
             .child(self.render_session_chip(cx))
+            // The tabs start here.
+            .child(div().flex_none().ml_2().w(px(1.)).h(px(18.)).bg(rgb(p.hairline)))
             .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).bg(gpui_kit::hsla(0., 0., 0., 0.)).pill(true).renamable(true).confirm_close(true).addable(true).window_drag(b.draw || cfg!(target_os = "macos"))))
             .child(self.render_toolbar(cx))
     }
