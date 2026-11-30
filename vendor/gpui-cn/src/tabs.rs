@@ -1,4 +1,5 @@
-//! Local change (rexa-desktop): `Tabs::pill`, rounded tabs with no outline or hairline.
+//! Local change (rexa-desktop): `Tabs::pill`, rounded tabs with no outline or hairline, and
+//! `Tabs::window_drag`, the strip's empty end as a title bar.
 //!
 //! A browser-style tab strip: a bar of tabs whose selected tab merges into
 //! the content below it, with a close control, a new-tab control, and

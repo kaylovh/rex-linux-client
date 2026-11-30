@@ -1,3 +1,5 @@
+//! Local change (rexa-desktop): no background under a window that draws its own decorations.
+//!
 //! gpui-cn's part of every window: a plugin on gpui-base's [`Root`].
 
 use gpui_kit::{

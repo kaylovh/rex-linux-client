@@ -53,5 +53,6 @@ The full-screen terminal client `rexa` (Zig, v0.1.0 alphas) lives on the
 ## Credits
 
 - Terminal component adapted from [gpui-cn](https://crates.io/crates/gpui-cn) 0.9.0 (Apache-2.0), see `vendor/gpui-cn/VENDORED.md`.
+- [gpui-component](https://crates.io/crates/gpui-component) 0.8.1 (Apache-2.0), one file changed, see `vendor/gpui-component/VENDORED.md`.
 - Terminal icons: [Nerd Fonts](https://www.nerdfonts.com) Symbols Only (MIT), `crates/app/assets/fonts/`.
 - Basalt Shore theme colours after the T3Code community theme by ultramenid.

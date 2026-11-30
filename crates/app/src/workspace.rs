@@ -4305,12 +4305,7 @@ impl Render for Workspace {
             .children(self.render_dock_menu(cx))
             .children(self.dock_drag_overlay(window, cx))
             .children(self.drag_overlay(cx))
-            .children(self.render_modal(cx))
-            // gpui-component rings a client-decorated window with a grey 1px border it gives no
-            // way to change; paint it over in the window's own colour, outside the clip.
-            .when(matches!(window.window_decorations(), Decorations::Client { .. }), |d| {
-                d.child(deferred(div().absolute().top(px(-1.)).left(px(-1.)).right(px(-1.)).bottom(px(-1.)).border_1().border_color(crate::style::chrome_fill())))
-            });
+            .children(self.render_modal(cx));
         // The window's frame (shadow, resize edges) comes from gpui-component's root.
         root
     }

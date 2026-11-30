@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/gpui-component"]
 members = ["crates/app", "crates/files", "crates/rex-client", "crates/rex-proto", "crates/rexterm", "vendor/gpui-cn"]
 
 [workspace.package]
@@ -18,3 +19,7 @@ base64 = "0.22"
 sha1 = "0.10"
 getrandom = "0.3"
 libc = "0.2"
+
+# One file changed, see vendor/gpui-component/VENDORED.md.
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }
