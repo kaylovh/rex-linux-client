@@ -56,6 +56,27 @@ pub struct Settings {
     pub icon: Option<String>,
     /// Shortcuts that differ from the built-in ones.
     pub shortcuts: ShortcutSettings,
+    /// How opaque the window's background is, in percent (60–100); None: fully.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_percent")]
+    pub window_opacity: Option<u8>,
+    /// Blur what shows through a see-through window (KDE).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub window_blur: bool,
+}
+
+/// The opacities Settings offers, in percent.
+pub const OPACITY_STEPS: [u8; 7] = [100, 95, 90, 85, 80, 70, 60];
+
+impl Settings {
+    /// The window background's opacity, 0.6–1.0.
+    pub fn opacity(&self) -> f32 {
+        f32::from(self.window_opacity.unwrap_or(100).clamp(60, 100)) / 100.0
+    }
+}
+
+/// A number, or None for anything else, so a bad value doesn't make the whole file unreadable.
+fn lenient_percent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_u64().map(|n| n.min(100) as u8))
 }
 
 /// The `shortcuts` block, kept as written so entries this version doesn't know survive a save.
@@ -245,6 +266,22 @@ pub fn save_state(dir: &Path, s: &WorkspaceState) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn window_opacity_is_clamped_and_lenient() {
+        let s = |j: &str| serde_json::from_str::<Settings>(j).unwrap();
+        assert_eq!(s("{}").opacity(), 1.0);
+        assert!(!s("{}").window_blur);
+        assert_eq!(s(r#"{"window_opacity": 85}"#).opacity(), 0.85);
+        assert_eq!(s(r#"{"window_opacity": 30}"#).opacity(), 0.6);
+        assert_eq!(s(r#"{"window_opacity": 150}"#).opacity(), 1.0);
+        assert_eq!(s(r#"{"window_opacity": 85.5}"#).opacity(), 1.0);
+        let bad = s(r#"{"window_opacity": "x", "theme": "Nord"}"#);
+        assert_eq!((bad.opacity(), bad.theme.as_deref()), (1.0, Some("Nord")));
+        assert!(s(r#"{"window_blur": true}"#).window_blur);
+        // Defaults aren't written.
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("window_"));
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rexa-desktop-cfg-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -274,6 +311,8 @@ mod tests {
             shown_hosts: vec![ShownHosts { server: "local".into(), hosts: vec!["studio".into()] }],
             download_dir: Some("/data/in".into()),
             shortcuts: ShortcutSettings { prefix: Some("ctrl-a".into()), bindings: [("zoom".to_string(), String::new())].into() },
+            window_opacity: Some(90),
+            window_blur: true,
             theme: Some("Nord".into()),
             icon: Some("/home/me/icon.png".into()),
         };

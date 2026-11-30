@@ -61,6 +61,13 @@ pub fn palette_of(th: &crate::theme::AppTheme) -> Palette {
     }
 }
 
+/// The main window's surface, as see-through as the window opacity setting says.
+pub fn chrome_fill() -> gpui_kit::Hsla {
+    let mut c: gpui_kit::Hsla = rgb(palette().chrome).into();
+    c.a = crate::theme::opacity();
+    c
+}
+
 /// `a` moved toward `b` by `f` (0..1).
 pub fn blend(a: u32, b: u32, f: f32) -> u32 {
     let ch = |c: u32, s: u32| ((c >> s) & 0xff) as f32;
@@ -241,6 +248,20 @@ mod tests {
         for accent in [0x22c55e, 0x06b6d4, 0x14b8a6, 0x0ea5e9, 0xf97316, 0x3b82f6, 0x8b5cf6, 0xeab308, 0x000000, 0xffffff] {
             assert!(contrast(readable_on(accent), accent) >= 4.5, "{accent:06x}");
         }
+    }
+
+    #[test]
+    fn chrome_fill_follows_opacity() {
+        crate::theme::set_opacity(0.8);
+        let see_through = chrome_fill();
+        crate::theme::set_opacity(1.0);
+        assert!((see_through.a - 0.8).abs() < 0.001);
+        assert_eq!(chrome_fill().a, 1.0);
+        // Out of range is held to what Settings offers.
+        crate::theme::set_opacity(0.1);
+        let low = chrome_fill().a;
+        crate::theme::set_opacity(1.0);
+        assert!((low - 0.6).abs() < 0.001);
     }
 
     #[test]

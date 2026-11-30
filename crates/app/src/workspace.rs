@@ -113,6 +113,21 @@ fn initial_status(control: &Control, sessions: &[SessionInfo]) -> Vec<(String, S
 }
 
 /// The empty-sidebar hint, with the keys as set.
+/// The window opacity and blur from `s`; the surface under the app is left clear so the
+/// workspace's own see-through background is what shows.
+fn apply_window_look(s: &Settings, window: &mut Window, cx: &mut App) {
+    crate::theme::set_opacity(s.opacity());
+    window.set_background_appearance(if s.window_blur && s.opacity() < 1.0 { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Transparent });
+    window.defer(cx, |window, cx| {
+        if let Some(Some(root)) = window.root::<gpui_kit::base::Root>() {
+            root.update(cx, |r, cx| {
+                r.style().background = Some(gpui_kit::hsla(0., 0., 0., 0.).into());
+                cx.notify();
+            });
+        }
+    });
+}
+
 fn no_sessions_text(km: &Keymap) -> String {
     match km.hint(Action::NewSession) {
         Some(h) => format!("{} {h} {}", t("No sessions. Press", "没有 session。按"), t("for a new one.", "新建。")),
@@ -337,6 +352,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(init: Init, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        apply_window_look(&init.settings, window, cx);
         let tabs = cx.new(|_| TabsState::new([]));
         let st = &init.state;
         let docks = st
@@ -2832,6 +2848,7 @@ impl Workspace {
         crate::i18n::set_language(s.language);
         let font_changed = s.font != self.settings.font;
         let theme_changed = s.theme != self.settings.theme;
+        let (old_opacity, old_blur) = (self.settings.window_opacity, self.settings.window_blur);
         #[cfg(target_os = "linux")]
         if s.icon != self.settings.icon
             && let (Some(home), Ok(exe)) = (crate::desktop::data_home(|k| std::env::var(k).ok()), std::env::current_exe())
@@ -2853,6 +2870,9 @@ impl Workspace {
                     term.update(cx, |t, cx| t.set_colors(colors.clone(), cx));
                 }
             }
+        }
+        if self.settings.window_opacity != old_opacity || self.settings.window_blur != old_blur {
+            apply_window_look(&self.settings, window, cx);
         }
         if font_changed {
             let appearance = terminal_config(&self.settings.font).appearance().clone();
@@ -3339,13 +3359,12 @@ impl Workspace {
             .w_full()
             .flex()
             .items_center()
-            .bg(rgb(p.chrome))
             .border_b_1()
             .border_color(rgb(p.hairline))
             .when(b.leading_inset > 0.0, |d| d.pl(px(b.leading_inset)))
             .when(b.draw, |d| d.child(self.render_window_buttons(cx)))
             .child(self.render_session_chip(cx))
-            .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).pill(true).renamable(true).confirm_close(true).addable(true).window_drag(b.draw)))
+            .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).bg(gpui_kit::hsla(0., 0., 0., 0.)).pill(true).renamable(true).confirm_close(true).addable(true).window_drag(b.draw)))
             .child(self.render_toolbar(cx))
     }
 
@@ -3463,7 +3482,7 @@ impl Workspace {
         };
         match (p.terminal, self.panes.terminal(&p.block_id)) {
             (true, Some(term)) => {
-                let mut c = cell.child(div().flex_1().min_h_0().relative().child(Terminal::new(SharedString::from(format!("t-{}", p.block_id)), term)));
+                let mut c = cell.child(div().flex_1().min_h_0().relative().child(Terminal::new(SharedString::from(format!("t-{}", p.block_id)), term).bg(gpui_kit::hsla(0., 0., 0., 0.))));
                 if let Some(bar) = self.search_bar(&p.block_id, cx) {
                     c = c.child(bar);
                 }
@@ -3728,7 +3747,7 @@ impl Workspace {
 
     fn panel_view(&self, p: Panel, cx: &mut Context<Self>) -> AnyElement {
         match p {
-            Panel::Sessions => div().size_full().overflow_hidden().bg(rgb(crate::style::palette().chrome)).child(self.render_sidebar(cx)).into_any_element(),
+            Panel::Sessions => div().size_full().overflow_hidden().child(self.render_sidebar(cx)).into_any_element(),
             Panel::Files => self.files.clone().into_any_element(),
             Panel::Preview if self.preview.read(cx).is_empty() => div()
                 .size_full()
@@ -3800,7 +3819,7 @@ impl Workspace {
         }
         let vertical = side != Side::Bottom;
         let pal = crate::style::palette();
-        let mut dock = div().relative().flex_none().flex().bg(rgb(pal.chrome));
+        let mut dock = div().relative().flex_none().flex();
         dock = match side {
             Side::Left => dock.flex_col().h_full().w(px(lay.left)).border_r_1().border_color(rgb(pal.hairline)),
             Side::Right => dock.flex_col().h_full().w(px(lay.right)).border_l_1().border_color(rgb(pal.hairline)),
@@ -3931,7 +3950,6 @@ impl Workspace {
             .gap_0p5()
             .border_t_1()
             .border_color(rgb(crate::style::palette().hairline))
-            .bg(rgb(crate::style::palette().chrome))
             .text_xs()
             .text_color(rgb(ui.muted));
         for p in self.docks.on(Side::Left) {
@@ -4166,24 +4184,23 @@ impl Render for Workspace {
         let conn = self.shown_machine().and_then(|m| m.conn.status(m.unresponsive).map(|s| format!("{}: {s}", m.spec.name)));
         let status = status_line(prefix, self.banner.as_deref(), conn.as_deref(), &self.notices);
         let ui = crate::theme::ui();
-        let chrome = crate::style::palette();
         let center = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(chrome.chrome))
             .child(self.render_panes(cx))
             .children(self.render_dock(Side::Bottom, &lay, cx));
         let body = div().flex_1().min_h_0().w_full().flex().children(self.render_dock(Side::Left, &lay, cx)).child(center).children(self.render_dock(Side::Right, &lay, cx));
         let top = self.render_top_bar(window, cx);
+        // One see-through surface; everything on it leaves its own background off.
         let root = div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(chrome.chrome))
+            .bg(crate::style::chrome_fill())
             .text_color(rgb(ui.text))
             .track_focus(&self.focus)
             .on_mouse_down(
@@ -4205,7 +4222,7 @@ impl Render for Workspace {
             // gpui-component rings a client-decorated window with a grey 1px border it gives no
             // way to change; paint it over in the window's own colour, outside the clip.
             .when(matches!(window.window_decorations(), Decorations::Client { .. }), |d| {
-                d.child(deferred(div().absolute().top(px(-1.)).left(px(-1.)).right(px(-1.)).bottom(px(-1.)).border_1().border_color(rgb(chrome.chrome))))
+                d.child(deferred(div().absolute().top(px(-1.)).left(px(-1.)).right(px(-1.)).bottom(px(-1.)).border_1().border_color(crate::style::chrome_fill())))
             });
         // The window's frame (shadow, resize edges) comes from gpui-component's root.
         root

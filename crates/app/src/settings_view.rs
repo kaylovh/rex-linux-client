@@ -137,7 +137,7 @@ impl Page {
             Page::Server => "server rex version api compatible tailscale process sessions clients config reload uptime running 服务器 服务端 版本 兼容 配置 重新加载 运行",
             Page::General => "general language english chinese downloads folder app icon 通用 语言 英文 中文 下载 目录 图标",
             Page::Hosts => "remote hosts machines ssh address add remove rex hosts sidebar 远程 主机 机器 地址 添加 移除 侧栏",
-            Page::Themes => "themes theme colors colours dark light appearance palette 主题 颜色 深色 浅色 外观 配色",
+            Page::Themes => "themes theme colors colours dark light appearance palette window opacity transparency transparent blur 主题 颜色 深色 浅色 外观 配色 窗口 透明 透明度 不透明度 模糊",
             Page::Terminal => "terminal font family size fallbacks emoji cjk 终端 字体 字号 备用",
             Page::Shortcuts => "shortcuts keys keyboard prefix ctrl-b bindings 快捷键 按键 键盘 前缀",
         }
@@ -256,6 +256,8 @@ pub struct SettingsView {
     shown_hosts: Vec<ShownHosts>,
     downloads: Entity<InputState>,
     theme: Option<String>,
+    window_opacity: Option<u8>,
+    window_blur: bool,
     icon: Entity<InputState>,
     config_dir: Option<std::path::PathBuf>,
     servers: Vec<ServerMachine>,
@@ -342,6 +344,8 @@ impl SettingsView {
             shown_hosts: settings.shown_hosts.clone(),
             downloads,
             theme: settings.theme.clone(),
+            window_opacity: settings.window_opacity,
+            window_blur: settings.window_blur,
             icon,
             config_dir: crate::config::config_dir(|k| std::env::var(k).ok()),
             servers,
@@ -477,6 +481,8 @@ impl SettingsView {
             shown_hosts: self.shown_hosts.clone(),
             download_dir: self.download_value(cx),
             theme: self.theme.clone(),
+            window_opacity: self.window_opacity.filter(|&o| o < 100),
+            window_blur: self.window_blur,
             icon: Some(self.icon.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()),
             shortcuts: self.shortcuts.clone(),
             ..self.base.clone()
@@ -932,6 +938,40 @@ impl SettingsView {
         let (all, errors) = crate::theme::load_all(self.config_dir.as_deref());
         let current = crate::theme::find(&all, self.theme.as_deref()).clone();
         let mut col = div().flex().flex_col();
+        let current_opacity = self.window_opacity.unwrap_or(100).clamp(60, 100);
+        let mut steps = div().flex().items_center().gap_1();
+        for o in crate::config::OPACITY_STEPS {
+            steps = steps.child(
+                crate::style::pill(o == current_opacity)
+                    .id(SharedString::from(format!("opacity-{o}")))
+                    .cursor_pointer()
+                    .text_sm()
+                    .child(format!("{o}%"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.window_opacity = Some(o);
+                        this.commit(cx);
+                    })),
+            );
+        }
+        col = col.child(section(t("Window", "窗口")).pt_0()).child(
+            card()
+                .child(row(t("Opacity", "不透明度"), Some(t("How much of what is behind the window shows through its background. Text stays solid.", "窗口背景透出后面内容的程度,文字保持不透明。").into()), steps))
+                .child(divider())
+                .child(row(
+                    t("Blur behind", "背景模糊"),
+                    Some(t("Blurs what shows through a see-through window (KDE).", "模糊透过窗口看到的内容(KDE)。").into()),
+                    Switch::new("window-blur").checked(self.window_blur).accessibility_label(t("Blur behind", "背景模糊")).on_change({
+                        let this = cx.weak_entity();
+                        move |on: &bool, _, cx| {
+                            let on = *on;
+                            let _ = this.update(cx, |this, cx| {
+                                this.window_blur = on;
+                                this.commit(cx);
+                            });
+                        }
+                    }),
+                )),
+        );
         for dark in [true, false] {
             let group: Vec<&crate::theme::AppTheme> = all.iter().filter(|th| th.dark == dark).collect();
             if group.is_empty() {
@@ -948,8 +988,7 @@ impl SettingsView {
             for th in group {
                 grid = grid.child(self.theme_card(th, th.name == current.name, cx));
             }
-            let first = dark;
-            col = col.child(section("").when(first, |d| d.pt_0()).child(head)).child(card().child(grid));
+            col = col.child(section("").child(head)).child(card().child(grid));
         }
         if let Some(dir) = self.config_dir.as_ref().map(|d| d.join("themes")) {
             let shown = dir.display().to_string();

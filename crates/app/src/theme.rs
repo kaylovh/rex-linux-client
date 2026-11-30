@@ -181,6 +181,19 @@ pub fn terminal_colors(t: &AppTheme) -> gpui_cn::terminal::TerminalColors {
     gpui_cn::terminal::TerminalColors::from_ghostty_theme(&ghostty_text(&t.terminal)).unwrap_or_default()
 }
 
+/// How opaque the window's background is (0.6–1.0), as f32 bits.
+static OPACITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// Sets how opaque the window's background is; held to 0.6–1.0.
+pub fn set_opacity(o: f32) {
+    OPACITY.store(o.clamp(0.6, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How opaque the window's background is.
+pub fn opacity() -> f32 {
+    f32::from_bits(OPACITY.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The theme in use, for code that draws (read without a context: one window, one thread).
 static CURRENT: std::sync::RwLock<Option<AppTheme>> = std::sync::RwLock::new(None);
 
