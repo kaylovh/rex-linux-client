@@ -113,6 +113,10 @@ fn initial_status(control: &Control, sessions: &[SessionInfo]) -> Vec<(String, S
 }
 
 /// The empty-sidebar hint, with the keys as set.
+/// Where a machine's name starts in the session list, and so its sessions' names: the heading's
+/// padding, chevron, gap, icon and gap.
+const NAME_INDENT: f32 = 4. + 12. + 4. + 16. + 8.;
+
 /// The window opacity and blur from `s`; the surface under the app is left clear so the
 /// workspace's own see-through background is what shows.
 fn apply_window_look(s: &Settings, window: &mut Window, cx: &mut App) {
@@ -348,6 +352,8 @@ pub struct Workspace {
     palette_level: Option<Sub>,
     palette_query_empty: bool,
     tasks: Vec<Task<()>>,
+    /// Machines (keys) folded in the session list.
+    folded: std::collections::BTreeSet<String>,
 }
 
 impl Workspace {
@@ -469,6 +475,7 @@ impl Workspace {
             palette_level: None,
             palette_query_empty: true,
             tasks: Vec::new(),
+            folded: init.state.folded.clone(),
         };
         cx.subscribe_in(&tabs, window, Self::on_tab_event).detach();
         // A tab's name field holds the focus while it is open; the terminal gets it back after.
@@ -820,6 +827,7 @@ impl Workspace {
             session,
             sidebar_open: self.docks.is_open(Panel::Sessions),
             sidebar_width: Some(self.docks.get(Panel::Sessions).size),
+            folded: self.folded.clone(),
             window_size: Some((f32::from(size.width), f32::from(size.height))),
             docks: Some(self.docks.clone()),
         };
@@ -1825,15 +1833,18 @@ impl Workspace {
                     self.new_session(k, window, cx);
                 }
             }
-            Row::AddHost => {
-                self.open_settings_at(crate::settings_view::Page::Hosts, None, window, cx);
-                if let Modal::Settings { view, .. } = &self.modal {
-                    view.update(cx, |v, cx| v.start_add_host(cx));
-                }
-            }
+            Row::AddHost => self.add_remote_host(window, cx),
             Row::Header { .. } => {}
         }
         cx.notify();
+    }
+
+    /// Settings, at the form that adds a remote host.
+    fn add_remote_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(crate::settings_view::Page::Hosts, None, window, cx);
+        if let Modal::Settings { view, .. } = &self.modal {
+            view.update(cx, |v, cx| v.start_add_host(cx));
+        }
     }
 
     /// The chip at the left of the tab strip: the shown session and its machine.
@@ -3237,6 +3248,7 @@ impl Workspace {
             .collect()
     }
 
+    /// The session list: machines that fold, their sessions indented under them.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = crate::style::palette();
         let hints = self.session_hints();
@@ -3257,29 +3269,88 @@ impl Workspace {
                 (ConnState::Failed(_), _) => p.error,
                 _ => p.warning,
             };
-            let mut header = crate::style::group_header(icon, tint, format!("{}{via}", m.spec.name))
-                .pt_3()
+            let folded = self.folded.contains(&key);
+            let shown = self.shown.as_deref() == Some(key.as_str());
+            let group = SharedString::from(format!("machine-row-{key}"));
+            let k = key.clone();
+            let mut header = div()
+                .id(group.clone())
+                .group(group.clone())
+                .relative()
+                .mt_2()
+                .h(px(28.))
+                .pl_1()
+                .pr_1()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(p.hover_bg)))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                // Folded with the session on screen inside: the heading stands for it.
+                .text_color(rgb(if folded && shown && m.model.current.is_some() { p.accent } else { p.muted }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    crate::sidebar::toggle(&mut this.folded, &k);
+                    this.save_state(window, cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(gpui_component::Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(12.)))
+                        .child(crate::style::tile(icon, tint, 16.)),
+                )
+                .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("{}{via}", m.spec.name)))
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(dot)))
-                .child(div().flex_1());
+                .child(div().flex_1())
+                .when(folded && !m.model.sessions.is_empty(), |d| {
+                    d.child(div().flex_none().text_xs().font_weight(FontWeight::NORMAL).group_hover(group.clone(), |s| s.invisible()).child(m.model.sessions.len().to_string()))
+                });
             if m.conn == ConnState::Connected {
-                let k = key.clone();
-                header = header.child(
-                    Button::new(SharedString::from(format!("info-{key}")))
-                        .ghost()
-                        .size(ButtonSize::Xs)
-                        .icon(IconName::Info)
-                        .tooltip(t("Server info", "服务端信息"))
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_server_info(k.clone(), window, cx))),
-                );
+                let (k, k2) = (key.clone(), key.clone());
+                header = header
+                    // Over the heading's end while the pointer is on it, taking no room otherwise.
+                    .child(
+                        div().absolute().right(px(30.)).rounded_md().bg(rgb(p.hover_bg)).invisible().group_hover(group, |s| s.visible()).child(
+                            Button::new(SharedString::from(format!("info-{key}")))
+                                .ghost()
+                                .size(ButtonSize::Xs)
+                                .icon(IconName::Info)
+                                .tooltip(t("Server info", "服务端信息"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_server_info(k.clone(), window, cx);
+                                })),
+                        ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("new-session-{key}")))
+                            .ghost()
+                            .size(ButtonSize::Xs)
+                            .icon(IconName::Plus)
+                            .tooltip(format!("{} {}", t("New session on", "新建 session:"), m.spec.name))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                // What is made here is to be seen here.
+                                this.folded.remove(&k2);
+                                this.new_session(k2.clone(), window, cx);
+                            })),
+                    );
             }
             list = list.child(header);
             if let Some(s) = m.conn.status(m.unresponsive) {
-                list = list.child(div().px_2().pb_1().text_xs().text_color(rgb(p.muted)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(s));
+                list = list.child(div().pl(px(NAME_INDENT)).pr_2().pb_1().text_xs().text_color(rgb(p.muted)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(s));
             }
             if matches!(m.conn, ConnState::Failed(_) | ConnState::Reconnecting) || m.unresponsive {
                 let k = key.clone();
                 list = list.child(
-                    div().px_1().pb_1().child(
+                    div().pl(px(NAME_INDENT)).pb_1().child(
                         Button::new(SharedString::from(format!("retry-{key}")))
                             .size(ButtonSize::Xs)
                             .icon(IconName::RefreshCw)
@@ -3288,8 +3359,7 @@ impl Workspace {
                     ),
                 );
             }
-            let shown = self.shown.as_deref() == Some(key.as_str());
-            for s in &m.model.sessions {
+            for s in m.model.sessions.iter().filter(|_| !folded) {
                 let (k, id) = (key.clone(), s.id.clone());
                 let selected = shown && m.model.current.as_deref() == Some(s.id.as_str());
                 let group = SharedString::from(format!("session-row-{key}-{}", s.id));
@@ -3301,20 +3371,29 @@ impl Workspace {
                     Status::Done => Some(p.success),
                 };
                 let hint = hints.get(&(key.clone(), s.id.clone())).cloned();
+                let mark = match crate::sidebar::mark(status, selected, p.selected_bg, p.selected_fg) {
+                    crate::sidebar::Mark::Nothing => None,
+                    crate::sidebar::Mark::Check => Some(gpui_component::Icon::new(IconName::Check).size(px(14.)).into_any_element()),
+                    crate::sidebar::Mark::Dot(c) => Some(div().size(px(7.)).rounded_full().bg(rgb(c)).into_any_element()),
+                };
                 let mut row = crate::style::pill(selected)
+                    .pl(px(NAME_INDENT - 24.))
+                    .flex_none()
                     .id(SharedString::from(format!("session-{key}-{}", s.id)))
                     .group(group.clone())
+                    .relative()
                     .h(px(30.))
                     .text_sm()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| this.open(k.clone(), id.clone(), window, cx)))
-                    .child(div().flex_none().size(px(7.)).rounded_full().when_some(status, |d, c| d.bg(rgb(c))))
+                    // The mark sits under the machine's icon, the name under its name.
+                    .child(div().flex_none().size(px(16.)).flex().items_center().justify_center().children(mark))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(session_name(&s.id, &s.label)))
-                    .children(hint.map(|h| div().flex_none().text_xs().opacity(0.6).child(h)));
+                    .children(hint.map(|h| div().flex_none().text_xs().opacity(0.6).group_hover(group.clone(), |s| s.invisible()).child(h)));
                 if m.conn == ConnState::Connected {
                     let (k, id) = (key.clone(), s.id.clone());
                     row = row.child(
-                        div().flex_none().invisible().group_hover(group, |s| s.visible()).child(
+                        div().absolute().right(px(6.)).rounded_md().bg(rgb(if selected { p.selected_bg } else { p.hover_bg })).invisible().group_hover(group, |s| s.visible()).child(
                             Button::new(SharedString::from(format!("close-session-{key}-{}", s.id)))
                                 .ghost()
                                 .size(ButtonSize::Xs)
@@ -3329,25 +3408,32 @@ impl Workspace {
                 }
                 list = list.child(row);
             }
-            if m.conn == ConnState::Connected {
-                let k = key.clone();
-                list = list.child(
-                    crate::style::pill(false)
-                        .id(SharedString::from(format!("new-session-{key}")))
-                        .h(px(28.))
-                        .text_sm()
-                        .text_color(rgb(p.muted))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| this.new_session(k.clone(), window, cx)))
-                        .child(gpui_component::Icon::new(IconName::Plus).size(px(12.)))
-                        .child(t("New session", "新建 session")),
-                );
-            }
         }
+        let action = |id: &'static str, icon: IconName, label: &'static str, hint: Option<String>| {
+            crate::style::pill(false)
+                .id(id)
+                .flex_none()
+                .h(px(30.))
+                .pl(px(NAME_INDENT - 24.))
+                .text_sm()
+                .cursor_pointer()
+                .child(div().flex_none().size(px(16.)).flex().items_center().justify_center().child(gpui_component::Icon::new(icon).size(px(13.))))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
+                .children(hint.map(|h| div().flex_none().text_xs().opacity(0.6).child(h)))
+        };
+        list = list.child(div().flex_none().h(px(1.)).mx_1().my_2().bg(rgb(p.hairline)));
+        if let Some(k) = self.shown_machine().filter(|m| m.conn == ConnState::Connected).map(|m| m.spec.key.clone()) {
+            list = list.child(
+                action("sidebar-new-session", IconName::Plus, t("New session", "新建 session"), self.keymap.hint(Action::NewSession)).on_click(cx.listener(move |this, _, window, cx| {
+                    this.folded.remove(&k);
+                    this.new_session(k.clone(), window, cx);
+                })),
+            );
+        }
+        list = list.child(action("sidebar-add-host", IconName::Globe, t("Add Remote Host…", "添加远程主机…"), None).on_click(cx.listener(|this, _, window, cx| this.add_remote_host(window, cx))));
         list
     }
 
-    /// Buttons for what otherwise only has a shortcut, at the right of the tab strip.
     /// The top of the window: window buttons (when the app draws its own decorations), the
     /// session chip, the tabs (whose empty end moves the window) and the toolbar.
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -3409,6 +3495,7 @@ impl Workspace {
             .child(button("wb-zoom", wb::ZOOM, IconName::Plus).on_click(|_, window, _| window.zoom_window()))
     }
 
+    /// Buttons for what otherwise only has a shortcut, at the right of the tab strip.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let tip = |label: &str, a: Action| match self.keymap.hint(a) {
             Some(h) => format!("{label} ({h})"),

@@ -20,6 +20,7 @@ mod preview;
 mod panes;
 mod server_info;
 mod settings_view;
+mod sidebar;
 mod style;
 mod switcher;
 mod theme;

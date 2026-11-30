@@ -140,6 +140,8 @@ pub struct WorkspaceState {
     pub session: Option<String>,
     pub sidebar_open: bool,
     pub sidebar_width: Option<f32>,
+    /// Machines (keys) folded in the session list.
+    pub folded: std::collections::BTreeSet<String>,
     pub window_size: Option<(f32, f32)>,
     pub files: FilesState,
     pub previews: Vec<SavedPreview>,
@@ -167,7 +169,7 @@ fn lenient_docks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate:
 
 impl Default for WorkspaceState {
     fn default() -> Self {
-        Self { machine: None, session: None, sidebar_open: true, sidebar_width: None, window_size: None, files: FilesState::default(), previews: Vec::new(), docks: None }
+        Self { machine: None, session: None, sidebar_open: true, sidebar_width: None, folded: Default::default(), window_size: None, files: FilesState::default(), previews: Vec::new(), docks: None }
     }
 }
 
@@ -318,6 +320,16 @@ mod tests {
         };
         save_settings(&d, &s, false).unwrap();
         assert_eq!(load_settings(&d), (s, None));
+    }
+
+    #[test]
+    fn folded_machines_round_trip() {
+        let d = tmp("folded");
+        let s = WorkspaceState { folded: ["mac".to_string()].into(), ..Default::default() };
+        save_state(&d, &s).unwrap();
+        assert_eq!(load_state(&d).folded, s.folded);
+        // A state from before folding.
+        assert!(serde_json::from_str::<WorkspaceState>("{}").unwrap().folded.is_empty());
     }
 
     #[test]
