@@ -26,7 +26,7 @@ impl TestServer {
         }
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
         let socket = run.join(format!("rexa-desktop-test-{pid}-{n}.sock"));
         let state_dir = std::env::temp_dir().join(format!("rexa-desktop-test-{pid}-{n}"));
         let _ = std::fs::remove_file(&socket);

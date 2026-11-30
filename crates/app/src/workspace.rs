@@ -121,7 +121,14 @@ const NAME_INDENT: f32 = 4. + 12. + 4. + 16. + 8.;
 /// workspace's own see-through background is what shows.
 fn apply_window_look(s: &Settings, window: &mut Window, cx: &mut App) {
     crate::theme::set_opacity(s.opacity());
-    window.set_background_appearance(if s.window_blur && s.opacity() < 1.0 { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Transparent });
+    window.set_background_appearance(if s.window_blur && s.opacity() < 1.0 {
+        WindowBackgroundAppearance::Blurred
+    } else if cfg!(target_os = "macos") && s.opacity() >= 1.0 {
+        // The system draws the shadow there: nothing has to be see-through.
+        WindowBackgroundAppearance::Opaque
+    } else {
+        WindowBackgroundAppearance::Transparent
+    });
     window.defer(cx, |window, cx| {
         if let Some(Some(root)) = window.root::<gpui_kit::base::Root>() {
             root.update(cx, |r, cx| {
@@ -388,7 +395,7 @@ impl Workspace {
             PreviewEvent::AllSaved => {
                 // Saved for a quit: go on.
                 this.save_state(window, cx);
-                cx.quit();
+                crate::quit(cx);
             }
             PreviewEvent::Saved => {
                 // A new file shows up in its folder.
@@ -397,6 +404,10 @@ impl Workspace {
             }
         })
         .detach();
+        // Whether quitting has to ask (see render) follows the editors.
+        #[cfg(target_os = "macos")]
+        cx.observe(&preview, |_, _, cx| cx.notify()).detach();
+        rexterm::terminal::set_option_as_alt(!init.settings.option_types);
         let files_state = init.state.files.clone();
         files.update(cx, |f, cx| {
             f.set_show_hidden(files_state.show_hidden, cx);
@@ -739,6 +750,21 @@ impl Workspace {
         }
     }
 
+    /// Quits, after asking about what would be lost.
+    pub fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_close(window, cx) {
+            crate::quit(cx);
+        }
+    }
+
+    /// A menu item that is also a shortcut; not while a dialog is open, as with the keys.
+    #[cfg(target_os = "macos")]
+    pub fn menu_action(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Modal::None | Modal::Search { .. }) {
+            self.run_action(a, window, cx);
+        }
+    }
+
     /// Whether the window can close now; with unsaved files, asks Save all / Discard / Cancel
     /// first and says no (the answer finishes the close).
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -760,7 +786,7 @@ impl Workspace {
                         this.quit_with_transfers = true;
                         if this.request_close(window, cx) {
                             this.abort_transfers();
-                            cx.quit();
+                            crate::quit(cx);
                         }
                     });
                 }
@@ -791,7 +817,7 @@ impl Workspace {
                 Ok(1) => {
                     this.save_state(window, cx);
                     this.abort_transfers();
-                    cx.quit();
+                    crate::quit(cx);
                 }
                 _ => {}
             });
@@ -1451,11 +1477,7 @@ impl Workspace {
             Command::ToggleSidebar => {
                 self.toggle_panel(Panel::Sessions, window, cx);
             }
-            Command::Quit => {
-                if self.request_close(window, cx) {
-                    cx.quit();
-                }
-            }
+            Command::Quit => self.quit(window, cx),
             Command::SendPrefix => {
                 if let Some(b) = focused {
                     if let Some(key) = to_rex_key(&crate::keys::prefix_key_input(self.keymap.prefix())) {
@@ -1504,6 +1526,13 @@ impl Workspace {
     /// Ctrl-b and the key after it, and the GUI shortcuts, before key bindings and the
     /// terminal see them.
     fn on_keystroke(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_keystroke(ev, window, cx);
+        // The key after the prefix is a command, not the start of a composition (macOS offers
+        // printable keys to the input method first).
+        rexterm::terminal::set_chord_pending(self.prefix);
+    }
+
+    fn take_keystroke(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Escape puts a dragged panel back.
         if self.dock_drag.is_some() && ev.keystroke.key == "escape" {
             self.finish_dock_drag(false, window, cx);
@@ -2857,6 +2886,9 @@ impl Workspace {
         self.settings_broken = false;
         self.notices.clear();
         crate::i18n::set_language(s.language);
+        #[cfg(target_os = "macos")]
+        crate::macos::set_menus(cx);
+        rexterm::terminal::set_option_as_alt(!s.option_types);
         let font_changed = s.font != self.settings.font;
         let theme_changed = s.theme != self.settings.theme;
         let (old_opacity, old_blur) = (self.settings.window_opacity, self.settings.window_blur);
@@ -3447,10 +3479,10 @@ impl Workspace {
             .items_center()
             .border_b_1()
             .border_color(rgb(p.hairline))
-            .when(b.leading_inset > 0.0, |d| d.pl(px(b.leading_inset)))
+            .when(b.leading_inset > 0.0 && !window.is_fullscreen(), |d| d.pl(px(b.leading_inset)))
             .when(b.draw, |d| d.child(self.render_window_buttons(cx)))
             .child(self.render_session_chip(cx))
-            .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).bg(gpui_kit::hsla(0., 0., 0., 0.)).pill(true).renamable(true).confirm_close(true).addable(true).window_drag(b.draw)))
+            .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).bg(gpui_kit::hsla(0., 0., 0., 0.)).pill(true).renamable(true).confirm_close(true).addable(true).window_drag(b.draw || cfg!(target_os = "macos"))))
             .child(self.render_toolbar(cx))
     }
 
@@ -4248,6 +4280,8 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_preview_dock(cx);
+        #[cfg(target_os = "macos")]
+        crate::macos::set_busy(self.transfers.active() > 0 || !self.preview.read(cx).dirty_names().is_empty());
         let f = self.frame(window);
         let lay = self.docks.layout(f.w, f.h);
         let insets = self.frame_insets.clone();

@@ -613,7 +613,7 @@ fn not_dir(e: FsError) -> FsError {
 mod tests {
     use super::*;
 
-    const SERVER: &str = "/usr/libexec/openssh/sftp-server";
+    const SERVER: &str = if cfg!(target_os = "macos") { "/usr/libexec/sftp-server" } else { "/usr/libexec/openssh/sftp-server" };
 
     fn server_argv(root: &str) -> Option<Vec<String>> {
         if !std::path::Path::new(SERVER).exists() {

@@ -257,6 +257,8 @@ impl Shortcut {
             "pagedown" => "PageDown".to_string(),
             "pageup" => "PageUp".to_string(),
             "enter" if cfg!(target_os = "macos") => "↩".to_string(),
+            "}" if cfg!(target_os = "macos") => "⇧]".to_string(),
+            "{" if cfg!(target_os = "macos") => "⇧[".to_string(),
             "left" if cfg!(target_os = "macos") => "←".to_string(),
             "right" if cfg!(target_os = "macos") => "→".to_string(),
             "up" if cfg!(target_os = "macos") => "↑".to_string(),
@@ -328,6 +330,9 @@ fn sc(s: &str) -> Shortcut {
     Shortcut::parse(s).expect("built-in shortcut")
 }
 
+/// With an arrow: focus the pane there.
+const FOCUS: &str = if cfg!(target_os = "macos") { "alt-cmd-" } else { "alt-" };
+
 /// The built-in shortcut of `a`, if it has one.
 pub fn default_shortcut(a: Action) -> Option<Shortcut> {
     let main = if cfg!(target_os = "macos") { "cmd-" } else { "ctrl-shift-" };
@@ -345,12 +350,13 @@ pub fn default_shortcut(a: Action) -> Option<Shortcut> {
         Action::Settings => k(","),
         Action::SessionSwitcher => k("k"),
         Action::NewSession => k("n"),
-        Action::NextTab => Some(sc("ctrl-pagedown")),
-        Action::PrevTab => Some(sc("ctrl-pageup")),
-        Action::FocusLeft => Some(sc("alt-left")),
-        Action::FocusRight => Some(sc("alt-right")),
-        Action::FocusUp => Some(sc("alt-up")),
-        Action::FocusDown => Some(sc("alt-down")),
+        // macOS reports Shift-] as "}". Option with the arrows moves by word in shells there.
+        Action::NextTab => Some(sc(if cfg!(target_os = "macos") { "cmd-}" } else { "ctrl-pagedown" })),
+        Action::PrevTab => Some(sc(if cfg!(target_os = "macos") { "cmd-{" } else { "ctrl-pageup" })),
+        Action::FocusLeft => Some(sc(&format!("{FOCUS}left"))),
+        Action::FocusRight => Some(sc(&format!("{FOCUS}right"))),
+        Action::FocusUp => Some(sc(&format!("{FOCUS}up"))),
+        Action::FocusDown => Some(sc(&format!("{FOCUS}down"))),
         Action::Session(n) => Some(sc(&format!("{}{n}", if cfg!(target_os = "macos") { "cmd-" } else { "alt-" }))),
         _ => None,
     }
@@ -573,10 +579,16 @@ mod tests {
         assert_eq!(m(","), Some(Action::Settings));
         assert_eq!(m("k"), Some(Action::SessionSwitcher));
         assert_eq!(m("n"), Some(Action::NewSession));
-        assert_eq!(act(&km, "ctrl-pagedown"), Some(Action::NextTab));
-        assert_eq!(act(&km, "ctrl-pageup"), Some(Action::PrevTab));
-        assert_eq!(act(&km, "alt-left"), Some(Action::FocusLeft));
-        assert_eq!(act(&km, "alt-down"), Some(Action::FocusDown));
+        let (next, prev) = if cfg!(target_os = "macos") { ("cmd-}", "cmd-{") } else { ("ctrl-pagedown", "ctrl-pageup") };
+        assert_eq!(act(&km, next), Some(Action::NextTab));
+        assert_eq!(act(&km, prev), Some(Action::PrevTab));
+        assert_eq!(act(&km, &format!("{FOCUS}left")), Some(Action::FocusLeft));
+        assert_eq!(act(&km, &format!("{FOCUS}down")), Some(Action::FocusDown));
+        if cfg!(target_os = "macos") {
+            // Word moves in the shell.
+            assert_eq!(act(&km, "alt-left"), None);
+            assert_eq!(km.hint(Action::NextTab).as_deref(), Some("⌘⇧]"));
+        }
         let n = if cfg!(target_os = "macos") { "cmd-3" } else { "alt-3" };
         assert_eq!(act(&km, n), Some(Action::Session(3)));
         assert!(km.prefix().matches(&ks("ctrl-b")));
@@ -727,7 +739,7 @@ mod tests {
     #[test]
     fn replace_moves_binding() {
         let mut s = ShortcutSettings::default();
-        let sc = Shortcut::parse("ctrl-shift-t").unwrap();
+        let sc = Shortcut::parse(&format!("{MAIN}t")).unwrap();
         let (km, _) = Keymap::from_settings(&s);
         let Some(Target::Action(other)) = km.user_of(&sc) else { panic!("ctrl-shift-t should be taken") };
         assert_eq!(other, Action::NewTab);
@@ -736,7 +748,7 @@ mod tests {
         let (km, notes) = Keymap::from_settings(&s);
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(km.get(Target::Action(Action::NewTab)), None);
-        assert_eq!(km.lookup(&ks("ctrl-shift-t")), Some(Action::Search));
+        assert_eq!(km.lookup(&ks(&format!("{MAIN}t"))), Some(Action::Search));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Rexa Desktop
 
-A desktop client for [Rex](https://superlogical.com) on Linux (macOS later): terminals that
+A desktop client for [Rex](https://superlogical.com) on Linux and macOS (Apple silicon): terminals that
 survive disconnects and sleep, with a file panel, a small editor and file transfer for the
 machines your Rex servers run on.
 
@@ -22,7 +22,7 @@ Alpha: everyday use works, expect rough edges.
   can be changed in Settings → Shortcuts.
 - **Looks** — one-piece window with its own title bar, built-in themes (One Dark, Dracula,
   Catppuccin, Tokyo Night, Gruvbox, Nord, GitHub Light, Solarized Light, Basalt Shore…) plus
-  your own JSON themes, window opacity and blur behind (KDE). English and Chinese.
+  your own JSON themes, window opacity and blur behind (KDE, macOS). English and Chinese.
 
 ## Install
 
@@ -36,6 +36,23 @@ Download `rexa-desktop-<version>-x86_64-linux.tar.gz` from the
 On first start it adds a **Rexa Desktop** entry with an icon to your app launcher. You need a
 Rex server, on this computer or reachable over ssh. The prebuilt binary needs glibc 2.44 or
 newer (e.g. Fedora 45) and libxkbcommon-x11; on other distributions build it yourself.
+
+### macOS
+
+Build it on the Mac (Apple silicon, macOS 13 or newer; Rust and the Xcode command line tools,
+no Zig):
+
+    tools/macos-app
+    cp -R "target/macos/Rexa Desktop.app" /Applications/
+
+The app is signed ad hoc, not notarized. One you built yourself just opens; a downloaded zip is
+stopped by Gatekeeper the first time: allow it under System Settings → Privacy & Security →
+Open Anyway, or run `xattr -dr com.apple.quarantine "/Applications/Rexa Desktop.app"`. Folder
+permissions may have to be given again after each update, since the signature changes.
+
+Shortcuts use Cmd (⌘T new tab, ⌘D split, ⌥⌘ with the arrows moves between panes, ⇧⌘[ and ⇧⌘]
+switch tabs, ⌘K sessions, ⌘P palette); `Ctrl-b` works as on Linux. Option is Alt for programs;
+Settings → Terminal can make it type symbols instead.
 
 ## Build
 

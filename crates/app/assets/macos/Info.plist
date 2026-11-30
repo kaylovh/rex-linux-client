@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>dev.rexa.Desktop</string>
+	<key>CFBundleName</key><string>Rexa Desktop</string>
+	<key>CFBundleDisplayName</key><string>Rexa Desktop</string>
+	<key>CFBundleExecutable</key><string>rexa-desktop</string>
+	<key>CFBundleIconFile</key><string>rexa</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleShortVersionString</key><string>@SHORT@</string>
+	<key>CFBundleVersion</key><string>@SHORT@</string>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string></array>
+	<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key><string>13.0</string>
+	<key>LSRequiresNativeExecution</key><true/>
+	<key>LSArchitecturePriority</key><array><string>arm64</string></array>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSLocalNetworkUsageDescription</key><string>Connects over ssh to Rex servers on your network.</string>
+	<key>NSDesktopFolderUsageDescription</key><string>The file panel shows and edits files here.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>The file panel shows and edits files here.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>Downloads from your machines go here.</string>
+</dict>
+</plist>

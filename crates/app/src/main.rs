@@ -6,6 +6,7 @@
 
 mod chrome;
 mod config;
+#[cfg(any(target_os = "linux", test))]
 mod desktop;
 mod dock;
 mod file_panel;
@@ -15,6 +16,8 @@ mod i18n;
 mod keys;
 mod locate;
 mod machines;
+#[cfg(target_os = "macos")]
+mod macos;
 mod palette;
 mod preview;
 mod panes;
@@ -63,7 +66,20 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args { endpoint, session })
 }
 
+/// Quits without asking again.
+pub fn quit(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    macos::allow_quit();
+    cx.quit();
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = macos::tool_path(&std::env::var("PATH").unwrap_or_default(), std::path::Path::new(&home));
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -124,7 +140,7 @@ fn main() {
         cx.bind_keys(default_key_bindings());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
-                cx.quit();
+                quit(cx);
             }
         })
         .detach();
@@ -134,7 +150,7 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // The app draws its own title bar (the tab row) and window buttons; where the
             // compositor keeps its own decorations, the app draws none.
-            titlebar: Some(TitlebarOptions { title: Some("rexa-desktop".into()), appears_transparent: true, ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some("rexa-desktop".into()), appears_transparent: true, traffic_light_position: Some(point(px(14.), px(13.))) }),
             window_decorations: Some(WindowDecorations::Client),
             // Clear round the frame, where the app draws the window's shadow.
             window_background: WindowBackgroundAppearance::Transparent,
@@ -145,6 +161,19 @@ fn main() {
         let init = init.take().expect("run once");
         gpui_kit::open_window(options, cx, |window, cx| {
             let ws = cx.new(|cx| workspace::Workspace::new(init, window, cx));
+            #[cfg(target_os = "macos")]
+            {
+                macos::install(&ws, window.window_handle(), cx);
+                // Quit from the Dock or by logging out doesn't close the window first.
+                let (w3, handle) = (ws.downgrade(), window.window_handle());
+                cx.on_app_quit(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = w3.update(cx, |w, cx| w.save_state(window, cx));
+                    });
+                    async {}
+                })
+                .detach();
+            }
             let w2 = ws.clone();
             // Unsaved files are asked about first; the answer finishes the close.
             window.on_window_should_close(cx, move |window, cx| w2.update(cx, |w, cx| w.request_close(window, cx)));

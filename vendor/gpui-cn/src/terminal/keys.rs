@@ -7,6 +7,8 @@
 //!
 //! Derived from Herdr (Apache-2.0).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui_kit::{Keystroke, Modifiers as GpuiModifiers, MouseButton as GpuiMouseButton};
 
 use crate::terminal::input::{
@@ -20,6 +22,42 @@ pub(crate) fn modifiers(modifiers: GpuiModifiers) -> Modifiers {
         alt: modifiers.alt,
         super_key: modifiers.platform,
     }
+}
+
+/// Local change (rexa-desktop): whether Option is Alt on macOS (else it types symbols).
+static OPTION_AS_ALT: AtomicBool = AtomicBool::new(true);
+/// Local change (rexa-desktop): whether the next key belongs to a chord of the application.
+static CHORD_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// On macOS, whether Option with a printable key is Alt with that key (the
+/// default) or types the layout's symbol. Nothing elsewhere.
+pub fn set_option_as_alt(on: bool) {
+    OPTION_AS_ALT.store(on, Ordering::Relaxed);
+}
+
+/// Whether the next key completes a chord the application handles itself,
+/// so an input method must not start composing with it.
+pub fn set_chord_pending(on: bool) {
+    CHORD_PENDING.store(on, Ordering::Relaxed);
+}
+
+/// Whether printable keys go to the platform's input method first.
+pub(crate) fn input_method_first(modifiers: GpuiModifiers) -> bool {
+    !CHORD_PENDING.load(Ordering::Relaxed)
+        && !(cfg!(target_os = "macos") && modifiers.alt && OPTION_AS_ALT.load(Ordering::Relaxed))
+}
+
+/// What Option does to a printable key on macOS: the key's own text (Option
+/// is Alt), or None for the platform to type the symbol.
+fn option_text(keystroke: &Keystroke, as_alt: bool) -> Option<String> {
+    if !as_alt {
+        return None;
+    }
+    Some(if keystroke.modifiers.shift {
+        keystroke.key.to_uppercase()
+    } else {
+        keystroke.key.clone()
+    })
 }
 
 /// What a focused terminal does with a key that a binding outside it
@@ -56,12 +94,22 @@ pub(crate) fn key(keystroke: &Keystroke, action: KeyAction) -> Option<KeyInput> 
     if keystroke.modifiers.platform {
         return None;
     }
+    let mods = keystroke.modifiers;
+    if cfg!(target_os = "macos") && mods.alt && !mods.control && keystroke.key.chars().count() == 1 {
+        let text = option_text(keystroke, OPTION_AS_ALT.load(Ordering::Relaxed))?;
+        return Some(KeyInput {
+            key: keystroke.key.clone(),
+            text: Some(text),
+            modifiers: modifiers(mods),
+            action,
+        });
+    }
     Some(KeyInput {
         key: keystroke.key.clone(),
         text: keystroke
             .key_char
             .as_ref()
-            .filter(|text| !text.is_empty())
+            .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
             .cloned(),
         modifiers: modifiers(keystroke.modifiers),
         action,
@@ -169,6 +217,21 @@ mod tests {
         assert_eq!(shift_enter.key, "enter");
         assert!(shift_enter.modifiers.shift);
         assert_eq!(key_action(true), KeyAction::Repeat);
+    }
+
+    #[test]
+    fn option_is_alt_or_types_a_symbol() {
+        assert_eq!(option_text(&keystroke("alt-a"), true).as_deref(), Some("a"));
+        assert_eq!(option_text(&keystroke("alt-shift-a"), true).as_deref(), Some("A"));
+        assert_eq!(option_text(&keystroke("alt-a"), false), None);
+    }
+
+    #[test]
+    fn control_characters_are_not_text() {
+        // macOS gives Enter and Tab a character.
+        let mut enter = keystroke("shift-enter");
+        enter.key_char = Some("\n".into());
+        assert_eq!(key(&enter, KeyAction::Press).expect("key").text, None);
     }
 
     #[test]

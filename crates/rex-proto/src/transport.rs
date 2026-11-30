@@ -29,7 +29,10 @@ impl std::fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Put in front of a remote command so a non-interactive ssh shell finds rex.
-pub const REMOTE_PATH: &str = "PATH=\"$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Rex.app/Contents/MacOS:/Applications/Rex.app/Contents/Resources\"; export PATH; ";
+pub const REMOTE_PATH: &str = "PATH=\"$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Rex.app/Contents/MacOS:/Applications/Rex.app/Contents/Resources:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"; export PATH; ";
+
+/// Where Rex.app on a Mac keeps its rex CLI, under the home folder.
+pub const MAC_REX_DIR: &str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS";
 
 /// it's -> 'it'\''s', for the remote shell
 fn shell_quote(s: &str) -> String {
@@ -87,8 +90,22 @@ fn split_words(s: &str) -> Result<Vec<String>, ParseError> {
     Ok(words)
 }
 
+/// Where the shared ssh sockets go: $XDG_RUNTIME_DIR, else a folder only this user can use.
+/// Not $TMPDIR: on macOS it is so long that a socket's path in it goes over the 104 byte limit.
 fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
+    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
+        // SAFETY: getuid has no preconditions.
+        PathBuf::from(format!("/tmp/rexa-{}", unsafe { libc::getuid() }))
+    })
+}
+
+/// Makes `dir` if it's missing; whether it is a real folder of this user's that nobody else
+/// can use (in /tmp anyone could have made it first).
+fn private_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    // SAFETY: getuid has no preconditions.
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o077 == 0)
 }
 
 impl Endpoint {
@@ -198,6 +215,10 @@ impl Endpoint {
                 })
             }
             Endpoint::Command(argv) => {
+                if argv[0] == "ssh" {
+                    // Something may have cleaned /tmp since the address was parsed.
+                    private_dir(&runtime_dir());
+                }
                 let mut child = Command::new(&argv[0])
                     .args(&argv[1..])
                     .stdin(Stdio::piped())
@@ -294,7 +315,9 @@ fn ssh_argv(rest: &str) -> Option<(Vec<String>, String)> {
     if rest.is_empty() {
         return None;
     }
-    let control_path = runtime_dir().join("rexa-desktop-%C");
+    let dir = runtime_dir();
+    // No safe place for the socket: one connection per use instead.
+    let control_path = if private_dir(&dir) { dir.join("rexa-desktop-%C") } else { PathBuf::from("none") };
     let mut argv: Vec<String> = [
         "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
         "-o", "ServerAliveCountMax=2",
@@ -373,6 +396,23 @@ mod tests {
         assert!(a.iter().any(|x| x == "ControlPersist=60"));
         assert!(a.iter().any(|x| x.starts_with("ControlPath=") && x.ends_with("/rexa-desktop-%C")));
         assert_eq!(a[0], "ssh");
+    }
+
+    #[test]
+    fn socket_dir_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("rexa-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(private_dir(&d));
+        assert!(private_dir(&d), "made before");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!private_dir(&d), "others can enter");
+        let link = d.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&d, &link).unwrap();
+        assert!(!private_dir(&link), "a link");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

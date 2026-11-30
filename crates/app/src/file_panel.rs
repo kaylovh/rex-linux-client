@@ -122,6 +122,11 @@ pub fn fs_error_text(e: &FsError) -> String {
     match e {
         FsError::NotFound => t("Not found.", "找不到。").into(),
         FsError::Exists => t("Something with that name is already there.", "已有同名文件或文件夹。").into(),
+        FsError::Denied if cfg!(target_os = "macos") => t(
+            "Permission denied. On this Mac, check System Settings → Privacy & Security → Files and Folders (or Full Disk Access) for Rexa Desktop; on a remote Mac, Full Disk Access for remote login.",
+            "没有权限。本机请在“系统设置 → 隐私与安全性 → 文件与文件夹(或完全磁盘访问权限)”里检查 Rexa Desktop;远程 Mac 请为“远程登录”打开完全磁盘访问权限。",
+        )
+        .into(),
         FsError::Denied => t("Permission denied.", "没有权限。").into(),
         FsError::NotDir => t("Not a folder.", "不是文件夹。").into(),
         FsError::ReadOnly(_) => t("Read-only: files here are reached through Rex, which can only read them.", "只读:这台机器的文件经 Rex 访问,只能读取。").into(),

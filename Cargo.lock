@@ -6834,10 +6834,12 @@ dependencies = [
 name = "rexa-desktop"
 version = "1.0.0-alpha.1"
 dependencies = [
+ "async-channel",
  "files",
  "gpui-cn",
  "gpui-component",
  "gpui-kit",
+ "objc2 0.6.5",
  "rex-client",
  "rex-proto",
  "rexterm",

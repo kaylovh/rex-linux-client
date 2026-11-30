@@ -770,7 +770,12 @@ fn window_drag_room(room: Div, id: ElementId, window: &mut Window, cx: &mut App)
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             if event.click_count >= 2 {
                 down.update(cx, |p, _| *p = false);
-                window.zoom_window();
+                // What a double click does is a system setting on macOS.
+                if cfg!(target_os = "macos") {
+                    window.titlebar_double_click();
+                } else {
+                    window.zoom_window();
+                }
             } else {
                 down.update(cx, |p, _| *p = true);
             }

@@ -104,6 +104,12 @@ impl EntityInputHandler for TerminalState {
         )
     }
 
+    /// Local change (rexa-desktop): the application's chords and, on macOS,
+    /// Option as Alt go past the input method.
+    fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        crate::terminal::keys::input_method_first(window.modifiers())
+    }
+
     fn character_index_for_point(
         &mut self,
         _point: Point<Pixels>,

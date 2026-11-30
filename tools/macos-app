@@ -1,0 +1,22 @@
+#!/bin/sh
+# Builds "Rexa Desktop.app" (Apple silicon, ad-hoc signed) and a zip of it into target/macos.
+set -eu
+cd "$(dirname "$0")/.."
+target=aarch64-apple-darwin
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --locked --target $target -p rexa-desktop
+out=target/macos
+app="$out/Rexa Desktop.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "target/$target/release/rexa-desktop" "$app/Contents/MacOS/"
+cp crates/app/assets/macos/rexa.icns "$app/Contents/Resources/"
+sed "s/@SHORT@/${version%%-*}/" crates/app/assets/macos/Info.plist > "$app/Contents/Info.plist"
+plutil -lint -s "$app/Contents/Info.plist"
+codesign --force --sign - --identifier dev.rexa.Desktop "$app"
+codesign --verify --strict "$app"
+zip="$out/rexa-desktop-$version-arm64-macos.zip"
+rm -f "$zip"
+ditto -c -k --keepParent "$app" "$zip"
+echo "$app"
+echo "$zip"

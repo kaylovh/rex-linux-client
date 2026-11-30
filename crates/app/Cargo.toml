@@ -22,5 +22,9 @@ files = { path = "../files" }
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+async-channel.workspace = true
+objc2 = "0.6"
+
 [dev-dependencies]
 ttf-parser = "0.25"

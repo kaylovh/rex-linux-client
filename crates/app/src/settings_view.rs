@@ -138,7 +138,7 @@ impl Page {
             Page::General => "general language english chinese downloads folder app icon 通用 语言 英文 中文 下载 目录 图标",
             Page::Hosts => "remote hosts machines ssh address add remove rex hosts sidebar 远程 主机 机器 地址 添加 移除 侧栏",
             Page::Themes => "themes theme colors colours dark light appearance palette window opacity transparency transparent blur 主题 颜色 深色 浅色 外观 配色 窗口 透明 透明度 不透明度 模糊",
-            Page::Terminal => "terminal font family size fallbacks emoji cjk 终端 字体 字号 备用",
+            Page::Terminal => "terminal option alt keyboard 键盘 font family size fallbacks emoji cjk 终端 字体 字号 备用",
             Page::Shortcuts => "shortcuts keys keyboard prefix ctrl-b bindings 快捷键 按键 键盘 前缀",
         }
     }
@@ -258,6 +258,7 @@ pub struct SettingsView {
     theme: Option<String>,
     window_opacity: Option<u8>,
     window_blur: bool,
+    option_types: bool,
     icon: Entity<InputState>,
     config_dir: Option<std::path::PathBuf>,
     servers: Vec<ServerMachine>,
@@ -346,6 +347,7 @@ impl SettingsView {
             theme: settings.theme.clone(),
             window_opacity: settings.window_opacity,
             window_blur: settings.window_blur,
+            option_types: settings.option_types,
             icon,
             config_dir: crate::config::config_dir(|k| std::env::var(k).ok()),
             servers,
@@ -483,6 +485,7 @@ impl SettingsView {
             theme: self.theme.clone(),
             window_opacity: self.window_opacity.filter(|&o| o < 100),
             window_blur: self.window_blur,
+            option_types: self.option_types,
             icon: Some(self.icon.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()),
             shortcuts: self.shortcuts.clone(),
             ..self.base.clone()
@@ -748,8 +751,8 @@ impl SettingsView {
                         move |this, _, window, cx| this.browse(downloads.clone(), true, window, cx),
                     ))),
             )))
-            .child(section(t("App", "程序")))
-            .child(card().child(row(
+            // On macOS the icon is the app bundle's.
+            .when(cfg!(target_os = "linux"), |d| d.child(section(t("App", "程序"))).child(card().child(row(
                 t("App icon", "程序图标"),
                 Some(t("A PNG or SVG file. The taskbar shows it after the app restarts.", "PNG 或 SVG 文件。任务栏在程序重启后显示新图标。").into()),
                 div()
@@ -760,7 +763,7 @@ impl SettingsView {
                     .child(Button::new("icon-browse").outline().size(ButtonSize::Sm).label(t("Choose…", "选择…")).on_click(cx.listener(
                         move |this, _, window, cx| this.browse(icon.clone(), false, window, cx),
                     ))),
-            )))
+            ))))
     }
 
     fn render_hosts(&self, cx: &mut Context<Self>) -> Div {
@@ -959,7 +962,7 @@ impl SettingsView {
                 .child(divider())
                 .child(row(
                     t("Blur behind", "背景模糊"),
-                    Some(t("Blurs what shows through a see-through window (KDE).", "模糊透过窗口看到的内容(KDE)。").into()),
+                    Some(if cfg!(target_os = "macos") { t("Blurs what shows through a see-through window.", "模糊透过窗口看到的内容。") } else { t("Blurs what shows through a see-through window (KDE).", "模糊透过窗口看到的内容(KDE)。") }.into()),
                     Switch::new("window-blur").checked(self.window_blur).accessibility_label(t("Blur behind", "背景模糊")).on_change({
                         let this = cx.weak_entity();
                         move |on: &bool, _, cx| {
@@ -1008,8 +1011,8 @@ impl SettingsView {
         col
     }
 
-    fn render_terminal(&self) -> Div {
-        div()
+    fn render_terminal(&self, cx: &mut Context<Self>) -> Div {
+        let col = div()
             .flex()
             .flex_col()
             .child(section(t("Font", "字体")).pt_0())
@@ -1025,7 +1028,22 @@ impl SettingsView {
                         div().w(px(320.)).child(Input::new(&self.fallbacks)),
                     )),
             )
-            .child(note(t("Changes apply when you press Enter or leave the field.", "按 Enter 或离开输入框后生效。")))
+            .child(note(t("Changes apply when you press Enter or leave the field.", "按 Enter 或离开输入框后生效。")));
+        if !cfg!(target_os = "macos") {
+            return col;
+        }
+        let this = cx.weak_entity();
+        col.child(section(t("Keyboard", "键盘"))).child(card().child(row(
+            t("Option types symbols", "Option 键输入符号"),
+            Some(t("Off: Option is Alt for the program (Claude Code and shells use it). On: Option types å, ∂ and the like.", "关闭:Option 作为 Alt 传给程序(Claude Code 和 shell 会用到)。打开:Option 输入 å、∂ 等符号。").into()),
+            Switch::new("option-types").checked(self.option_types).accessibility_label(t("Option types symbols", "Option 键输入符号")).on_change(move |on: &bool, _, cx| {
+                let on = *on;
+                let _ = this.update(cx, |this, cx| {
+                    this.option_types = on;
+                    this.commit(cx);
+                });
+            }),
+        )))
     }
 
     /// The shortcuts as they are now.
@@ -1310,7 +1328,7 @@ impl Render for SettingsView {
             Page::General => self.render_general(cx),
             Page::Hosts => self.render_hosts(cx),
             Page::Themes => self.render_themes(cx),
-            Page::Terminal => self.render_terminal(),
+            Page::Terminal => self.render_terminal(cx),
             Page::Shortcuts => self.render_shortcuts(cx),
         };
         let error = self.error.clone().map(|e| {

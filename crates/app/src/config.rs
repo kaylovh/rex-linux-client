@@ -59,9 +59,12 @@ pub struct Settings {
     /// How opaque the window's background is, in percent (60–100); None: fully.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_percent")]
     pub window_opacity: Option<u8>,
-    /// Blur what shows through a see-through window (KDE).
+    /// Blur what shows through a see-through window (KDE, macOS).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub window_blur: bool,
+    /// macOS: Option types å, ∂ and the like in a terminal, instead of being Alt.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub option_types: bool,
 }
 
 /// The opacities Settings offers, in percent.
@@ -315,6 +318,7 @@ mod tests {
             shortcuts: ShortcutSettings { prefix: Some("ctrl-a".into()), bindings: [("zoom".to_string(), String::new())].into() },
             window_opacity: Some(90),
             window_blur: true,
+            option_types: true,
             theme: Some("Nord".into()),
             icon: Some("/home/me/icon.png".into()),
         };

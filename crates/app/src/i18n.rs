@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use crate::config::Language;
 
 /// Whether the locale (LC_ALL, then LC_MESSAGES, then LANG; the first that is set) is Chinese.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn zh_from(get: impl Fn(&str) -> Option<String>) -> bool {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
@@ -37,6 +38,9 @@ pub fn zh() -> bool {
     match CHOSEN.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
+        #[cfg(target_os = "macos")]
+        _ => *LOCALE_ZH.get_or_init(|| std::env::var("LC_ALL").ok().filter(|v| !v.is_empty()).map_or_else(crate::macos::prefers_chinese, |v| v.starts_with("zh"))),
+        #[cfg(not(target_os = "macos"))]
         _ => *LOCALE_ZH.get_or_init(|| zh_from(|k| std::env::var(k).ok())),
     }
 }

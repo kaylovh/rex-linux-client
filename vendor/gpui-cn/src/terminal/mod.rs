@@ -210,6 +210,7 @@ mod theme;
 
 pub use appearance::TerminalAppearance;
 pub use element::{KEY_CONTEXT, Terminal};
+pub use keys::{set_chord_pending, set_option_as_alt};
 pub use engine::{
     ByteHandle, ByteSink, ByteSource, Engine, ExitStatus, ForegroundProcess, InputRejected, InputRoute,
     TerminalSnapshot, TerminalStatus,
