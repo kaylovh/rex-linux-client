@@ -5,6 +5,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, Stateful, Styled as _, Subscription, Window,
     base::{Root, RootPlugin, TooltipOverlay},
     div,
+    prelude::FluentBuilder as _,
 };
 
 use crate::{ActiveTheme as _, Theme, TooltipHost};
@@ -71,14 +72,17 @@ impl RootPlugin for RootLayer {
         &self,
         surface: AnyElement,
         _: &Root,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
         let tokens = cx.theme();
+        // A window that draws its own decorations has a clear margin round its
+        // frame for the shadow: painting it would show as a band round the window.
+        let client_decorated = matches!(window.window_decorations(), gpui_kit::Decorations::Client { .. });
         div()
             .size_full()
             .font_family(tokens.font_family().clone())
-            .bg(tokens.background())
+            .when(!client_decorated, |d| d.bg(tokens.background()))
             .text_color(tokens.foreground())
             .child(surface)
     }
