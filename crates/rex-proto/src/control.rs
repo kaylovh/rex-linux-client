@@ -486,7 +486,12 @@ mod tests {
         assert!(fails().no_server(), "missing");
         // Dropping the listener leaves the file behind, as a killed server does.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-        assert!(fails().no_server(), "stale");
+        // A process another test starts holds a copy of the listener until it runs its program.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !fails().no_server() {
+            assert!(std::time::Instant::now() < deadline, "stale");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         std::fs::remove_file(&path).unwrap();
         assert!(!ConnectError::Io(io::ErrorKind::PermissionDenied.into()).no_server());
         assert!(!ConnectError::NoWelcome("x".into()).no_server());
