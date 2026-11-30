@@ -26,6 +26,10 @@ pub struct Palette {
     pub hover_bg: u32,
     /// The ring round the focused pane.
     pub ring: u32,
+    /// The one surface the main window's bars, docks and terminals sit on.
+    pub chrome: u32,
+    /// The thin line between areas of that surface.
+    pub hairline: u32,
 }
 
 pub fn palette() -> Palette {
@@ -52,6 +56,8 @@ pub fn palette_of(th: &crate::theme::AppTheme) -> Palette {
         selected_fg: readable_on(u.accent),
         hover_bg: blend(u.background, u.text, 0.06),
         ring: blend(u.background, u.accent, 0.6),
+        chrome: th.terminal.background,
+        hairline: blend(th.terminal.background, u.text, if th.dark { 0.12 } else { 0.14 }),
     }
 }
 
@@ -234,6 +240,16 @@ mod tests {
     fn selected_text_reads_on_any_accent() {
         for accent in [0x22c55e, 0x06b6d4, 0x14b8a6, 0x0ea5e9, 0xf97316, 0x3b82f6, 0x8b5cf6, 0xeab308, 0x000000, 0xffffff] {
             assert!(contrast(readable_on(accent), accent) >= 4.5, "{accent:06x}");
+        }
+    }
+
+    #[test]
+    fn chrome_is_one_surface() {
+        for th in crate::theme::builtin() {
+            let p = palette_of(&th);
+            assert_eq!(p.chrome, th.terminal.background, "{}: chrome differs from the terminal", th.name);
+            assert!(contrast(p.hairline, p.chrome) > 1.15, "{}: hairline invisible", th.name);
+            assert!(contrast(p.hairline, p.chrome) < 2.0, "{}: hairline too loud", th.name);
         }
     }
 

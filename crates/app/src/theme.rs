@@ -47,6 +47,16 @@ pub struct AppTheme {
 
 /// The colored tiles behind the settings pages' icons: the same in every theme, as in the
 /// Rex app on the Mac, with a white glyph on them.
+/// The window buttons the app draws when it decorates its own window.
+pub mod window_button {
+    use super::Rgb;
+    pub const CLOSE: Rgb = 0xff5f57;
+    pub const MINIMIZE: Rgb = 0xfebc2e;
+    pub const ZOOM: Rgb = 0x28c840;
+    /// The glyph shown on a button under the pointer.
+    pub const GLYPH: Rgb = 0x4d0000;
+}
+
 pub mod tile {
     use super::Rgb;
     pub const GLYPH: Rgb = 0xffffff;
@@ -237,10 +247,10 @@ pub fn apply(t: &AppTheme, cx: &mut gpui_kit::App) {
             "selection.background": hex(ui.selected),
             "list.active.background": hex(ui.selected),
             "list.hover.background": hex(ui.hover),
-            "sidebar.background": hex(ui.panel),
+            "sidebar.background": hex(t.terminal.background),
             "sidebar.foreground": hex(ui.text),
-            "tab_bar.background": hex(ui.panel),
-            "title_bar.background": hex(ui.panel),
+            "tab_bar.background": hex(t.terminal.background),
+            "title_bar.background": hex(t.terminal.background),
             "danger.background": hex(ui.error),
             "warning.background": hex(ui.warning),
             "success.background": hex(ui.success),

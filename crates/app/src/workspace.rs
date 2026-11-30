@@ -3328,6 +3328,68 @@ impl Workspace {
     }
 
     /// Buttons for what otherwise only has a shortcut, at the right of the tab strip.
+    /// The top of the window: window buttons (when the app draws its own decorations), the
+    /// session chip, the tabs (whose empty end moves the window) and the toolbar.
+    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let p = crate::style::palette();
+        let b = crate::chrome::buttons(matches!(window.window_decorations(), Decorations::Client { .. }), cfg!(target_os = "macos"));
+        div()
+            .flex_none()
+            .h(px(40.))
+            .w_full()
+            .flex()
+            .items_center()
+            .bg(rgb(p.chrome))
+            .border_b_1()
+            .border_color(rgb(p.hairline))
+            .when(b.leading_inset > 0.0, |d| d.pl(px(b.leading_inset)))
+            .when(b.draw, |d| d.child(self.render_window_buttons(cx)))
+            .child(self.render_session_chip(cx))
+            .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).pill(true).renamable(true).confirm_close(true).addable(true).window_drag(b.draw)))
+            .child(self.render_toolbar(cx))
+    }
+
+    /// Close, minimize and zoom, drawn by the app; their glyphs show while the pointer is over them.
+    fn render_window_buttons(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        use crate::theme::window_button as wb;
+        let button = |id: &'static str, color: u32, icon: IconName| {
+            div()
+                .id(id)
+                .size(px(12.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(color))
+                .cursor_pointer()
+                .text_color(rgb(color))
+                .group_hover("window-buttons", |s| s.text_color(rgb(wb::GLYPH)))
+                // The press is the button's, not the start of a window drag.
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .child(gpui_component::Icon::new(icon).size(px(8.)))
+        };
+        div()
+            .id("window-buttons")
+            .group("window-buttons")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(14.))
+            .pr(px(6.))
+            .h_full()
+            .child(button("wb-close", wb::CLOSE, IconName::Close).on_click(cx.listener(|this, _, window, cx| {
+                if this.request_close(window, cx) {
+                    window.remove_window();
+                }
+            })))
+            .child(button("wb-minimize", wb::MINIMIZE, IconName::Minus).on_click(|_, window, _| window.minimize_window()))
+            .child(button("wb-zoom", wb::ZOOM, IconName::Plus).on_click(|_, window, _| window.zoom_window()))
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let tip = |label: &str, a: Action| match self.keymap.hint(a) {
             Some(h) => format!("{label} ({h})"),
@@ -3666,10 +3728,7 @@ impl Workspace {
 
     fn panel_view(&self, p: Panel, cx: &mut Context<Self>) -> AnyElement {
         match p {
-            Panel::Sessions => {
-                let ui = crate::theme::ui();
-                div().size_full().overflow_hidden().bg(rgb(ui.panel)).child(self.render_sidebar(cx)).into_any_element()
-            }
+            Panel::Sessions => div().size_full().overflow_hidden().bg(rgb(crate::style::palette().chrome)).child(self.render_sidebar(cx)).into_any_element(),
             Panel::Files => self.files.clone().into_any_element(),
             Panel::Preview if self.preview.read(cx).is_empty() => div()
                 .size_full()
@@ -3739,13 +3798,13 @@ impl Workspace {
         if shown.is_empty() {
             return None;
         }
-        let ui = crate::theme::ui();
         let vertical = side != Side::Bottom;
-        let mut dock = div().relative().flex_none().flex().bg(rgb(ui.panel));
+        let pal = crate::style::palette();
+        let mut dock = div().relative().flex_none().flex().bg(rgb(pal.chrome));
         dock = match side {
-            Side::Left => dock.flex_col().h_full().w(px(lay.left)).border_r_1().border_color(rgb(ui.border)),
-            Side::Right => dock.flex_col().h_full().w(px(lay.right)).border_l_1().border_color(rgb(ui.border)),
-            Side::Bottom => dock.w_full().h(px(lay.bottom)).border_t_1().border_color(rgb(ui.border)),
+            Side::Left => dock.flex_col().h_full().w(px(lay.left)).border_r_1().border_color(rgb(pal.hairline)),
+            Side::Right => dock.flex_col().h_full().w(px(lay.right)).border_l_1().border_color(rgb(pal.hairline)),
+            Side::Bottom => dock.w_full().h(px(lay.bottom)).border_t_1().border_color(rgb(pal.hairline)),
         };
         // Along the dock: where it starts and how long it is, for the dividers.
         let (origin, length) = if vertical { (0.0, lay.body_h) } else { (lay.left, (lay.w - lay.left - lay.right).max(1.0)) };
@@ -3762,7 +3821,7 @@ impl Workspace {
                 false => cell.h_full(),
             };
             if i > 0 {
-                cell = if vertical { cell.border_t_1() } else { cell.border_l_1() }.border_color(rgb(ui.border));
+                cell = if vertical { cell.border_t_1() } else { cell.border_l_1() }.border_color(rgb(pal.hairline));
             }
             cell = cell.child(self.panel_title(p, cx)).child(div().flex_1().min_h_0().w_full().overflow_hidden().child(self.panel_view(p, cx)));
             dock = dock.child(cell);
@@ -3871,8 +3930,8 @@ impl Workspace {
             .items_center()
             .gap_0p5()
             .border_t_1()
-            .border_color(rgb(crate::style::palette().line))
-            .bg(rgb(ui.panel))
+            .border_color(rgb(crate::style::palette().hairline))
+            .bg(rgb(crate::style::palette().chrome))
             .text_xs()
             .text_color(rgb(ui.muted));
         for p in self.docks.on(Side::Left) {
@@ -4107,32 +4166,24 @@ impl Render for Workspace {
         let conn = self.shown_machine().and_then(|m| m.conn.status(m.unresponsive).map(|s| format!("{}: {s}", m.spec.name)));
         let status = status_line(prefix, self.banner.as_deref(), conn.as_deref(), &self.notices);
         let ui = crate::theme::ui();
+        let chrome = crate::style::palette();
         let center = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(ui.panel))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(40.))
-                    .flex()
-                    .items_center()
-                    .child(self.render_session_chip(cx))
-                    .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(Tabs::new("tabs", &self.tabs).pill(true).renamable(true).confirm_close(true).addable(true)))
-                    .child(self.render_toolbar(cx)),
-            )
+            .bg(rgb(chrome.chrome))
             .child(self.render_panes(cx))
             .children(self.render_dock(Side::Bottom, &lay, cx));
         let body = div().flex_1().min_h_0().w_full().flex().children(self.render_dock(Side::Left, &lay, cx)).child(center).children(self.render_dock(Side::Right, &lay, cx));
-        div()
+        let top = self.render_top_bar(window, cx);
+        let root = div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(ui.background))
+            .bg(rgb(chrome.chrome))
             .text_color(rgb(ui.text))
             .track_focus(&self.focus)
             .on_mouse_down(
@@ -4144,11 +4195,14 @@ impl Render for Workspace {
                 }),
             )
             .child(measure)
+            .child(top)
             .child(body)
             .child(self.render_status_bar(status, cx))
             .children(self.render_dock_menu(cx))
             .children(self.dock_drag_overlay(window, cx))
             .children(self.drag_overlay(cx))
-            .children(self.render_modal(cx))
+            .children(self.render_modal(cx));
+        // The window's frame (shadow, resize edges) comes from gpui-component's root.
+        root
     }
 }

@@ -4,6 +4,7 @@
 //!
 //! Without -S it shows this computer and the machines in the settings; with -S only that one.
 
+mod chrome;
 mod config;
 mod desktop;
 mod dock;
@@ -130,7 +131,13 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(w.max(480.)), px(h.max(320.))), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("rexa-desktop".into()), ..Default::default() }),
+            // The app draws its own title bar (the tab row) and window buttons; where the
+            // compositor keeps its own decorations, the app draws none.
+            titlebar: Some(TitlebarOptions { title: Some("rexa-desktop".into()), appears_transparent: true, ..Default::default() }),
+            window_decorations: Some(WindowDecorations::Client),
+            // Clear round the frame, where the app draws the window's shadow.
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_owns_titlebar_drag: true,
             app_id: Some("dev.rexa.Desktop".into()),
             ..Default::default()
         };

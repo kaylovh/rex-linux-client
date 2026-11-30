@@ -536,6 +536,7 @@ pub struct Tabs {
     renamable: bool,
     context_menu: Option<(Entity<MenuState>, TabMenu)>,
     pill: bool,
+    window_drag: bool,
 }
 
 type AddTrigger = Box<dyn FnOnce(Button) -> AnyElement>;
@@ -558,7 +559,17 @@ impl Tabs {
             renamable: false,
             context_menu: None,
             pill: false,
+            window_drag: false,
         }
+    }
+
+    /// Makes the empty room after the last control the window's title bar:
+    /// dragging it moves the window, double-clicking it maximizes or
+    /// restores, right-clicking opens the window menu. For a strip that
+    /// heads a window drawing its own decorations. Off by default.
+    pub fn window_drag(mut self, on: bool) -> Self {
+        self.window_drag = on;
+        self
     }
 
     /// Draws each tab as a rounded pill, filled when selected, with no
@@ -749,10 +760,35 @@ fn room(look: &Look, width: Pixels) -> Div {
         .border_color(look.outline)
 }
 
+/// `room` as a title bar: a press that moves moves the window, a double
+/// press zooms it, a right press opens the window menu.
+fn window_drag_room(room: Div, id: ElementId, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    let pending = window.use_keyed_state(id.clone(), cx, |_, _| false);
+    let (down, up, out, moved) = (pending.clone(), pending.clone(), pending.clone(), pending);
+    room.id(id)
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            if event.click_count >= 2 {
+                down.update(cx, |p, _| *p = false);
+                window.zoom_window();
+            } else {
+                down.update(cx, |p, _| *p = true);
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| up.update(cx, |p, _| *p = false))
+        .on_mouse_down_out(move |_, _, cx| out.update(cx, |p, _| *p = false))
+        .on_mouse_move(move |_, window, cx| {
+            if *moved.read(cx) {
+                moved.update(cx, |p, _| *p = false);
+                window.start_window_move();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
+}
+
 /// The hairline under the strip: every part of the strip but the selected
 /// tab draws its own piece of it at the bottom, and this fills the room
 /// after the last control.
-fn hairline(look: &Look) -> impl IntoElement {
+fn hairline(look: &Look) -> Div {
     room(look, look.edge).flex_1().min_w(look.edge)
 }
 
@@ -1311,7 +1347,14 @@ impl RenderOnce for Tabs {
                         this.child(room(&look, look.edge))
                             .child(slot(&look, control))
                     })
-                    .child(hairline(&look)),
+                    .child({
+                        let room = hairline(&look);
+                        if self.window_drag {
+                            window_drag_room(room, child("drag"), window, cx).into_any_element()
+                        } else {
+                            room.into_any_element()
+                        }
+                    }),
             )
             .when_some(self.context_menu, |this, (menu, _)| {
                 this.child(MenuPanels::new(child("menu"), &menu))
