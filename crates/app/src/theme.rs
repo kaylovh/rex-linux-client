@@ -346,6 +346,17 @@ mod tests {
     }
 
     #[test]
+    fn basalt_shore_has_both_appearances() {
+        let all = builtin();
+        let dark = all.iter().find(|t| t.name == "Basalt Shore").expect("Basalt Shore");
+        assert!(dark.dark);
+        assert_eq!((dark.ui.background, dark.ui.accent, dark.terminal.foreground), (0x181c1e, 0x7fd8c4, 0xc8d3d3));
+        let light = all.iter().find(|t| t.name == "Basalt Shore Light").expect("Basalt Shore Light");
+        assert!(!light.dark);
+        assert_eq!((light.ui.background, light.ui.accent, light.terminal.foreground), (0xf4f6f6, 0x0e7c69, 0x25292b));
+    }
+
+    #[test]
     fn builtins_are_complete() {
         let all = builtin();
         assert!(all.len() >= 8);

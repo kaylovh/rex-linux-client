@@ -334,5 +334,89 @@
     "#fdf6e3"
    ]
   }
+ },
+ {
+  "name": "Basalt Shore",
+  "dark": true,
+  "ui": {
+   "background": "#181c1e",
+   "panel": "#1b1f21",
+   "elevated": "#25282a",
+   "hover": "#222628",
+   "selected": "#2b3e3c",
+   "border": "#25282a",
+   "text": "#c8d3d3",
+   "muted": "#879090",
+   "accent": "#7fd8c4",
+   "warning": "#d2b071",
+   "error": "#dd7a72",
+   "success": "#9cc98a"
+  },
+  "terminal": {
+   "background": "#181c1e",
+   "foreground": "#c8d3d3",
+   "cursor": "#7fd8c4",
+   "selection": "#2b3e3c",
+   "palette": [
+    "#25282a",
+    "#dd7a72",
+    "#9cc98a",
+    "#d2b071",
+    "#729fc0",
+    "#b89ac8",
+    "#7fd8c4",
+    "#c8d3d3",
+    "#5f6869",
+    "#ea948d",
+    "#b5dba4",
+    "#e3c78e",
+    "#8fb8d4",
+    "#cdb2db",
+    "#a3e6d6",
+    "#eef3f3"
+   ]
+  }
+ },
+ {
+  "name": "Basalt Shore Light",
+  "dark": false,
+  "ui": {
+   "background": "#f4f6f6",
+   "panel": "#eef1f1",
+   "elevated": "#ffffff",
+   "hover": "#e4e8e8",
+   "selected": "#c5e8e0",
+   "border": "#d3d9d9",
+   "text": "#25292b",
+   "muted": "#576162",
+   "accent": "#0e7c69",
+   "warning": "#8f620f",
+   "error": "#c2453c",
+   "success": "#3d7a2c"
+  },
+  "terminal": {
+   "background": "#f4f6f6",
+   "foreground": "#25292b",
+   "cursor": "#0e7c69",
+   "selection": "#c5e8e0",
+   "palette": [
+    "#25292b",
+    "#c2453c",
+    "#3d7a2c",
+    "#8f620f",
+    "#2f6f9c",
+    "#87479b",
+    "#0e7c69",
+    "#6f797a",
+    "#576162",
+    "#a8362e",
+    "#4a8f37",
+    "#7d560c",
+    "#265d85",
+    "#743b88",
+    "#0b6656",
+    "#9aa4a4"
+   ]
+  }
  }
 ]
