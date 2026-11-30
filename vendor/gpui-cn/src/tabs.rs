@@ -573,7 +573,7 @@ impl Tabs {
         self
     }
 
-    /// Draws each tab as a rounded pill, filled when selected, with no
+    /// Draws each tab as a rounded pill, filled and underlined when selected, with no
     /// outline, shoulders, separators or hairline under the strip. Off by
     /// default.
     pub fn pill(mut self, pill: bool) -> Self {
@@ -945,7 +945,9 @@ impl RenderOnce for Tabs {
             .opacity(selection);
             let hairline_color = look.outline.opacity(1. - selection);
             let hover_color = if pill {
-                look.hover.opacity(hover.max(selection))
+                look.hover
+                    .opacity(hover)
+                    .interpolate(&look.foreground.opacity(0.13), selection)
             } else {
                 look.hover.opacity(hover)
             };
@@ -1133,6 +1135,21 @@ impl RenderOnce for Tabs {
                                 .px_2()
                                 .gap(look.gap)
                                 .text_color(text)
+                                .when(pill, |this| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left(look.radius)
+                                            .right(look.radius)
+                                            .h(px(2.))
+                                            .rounded_full()
+                                            .bg(look.ring.opacity(selection)),
+                                    )
+                                })
+                                .when(pill && selected, |this| {
+                                    this.font_weight(gpui_kit::FontWeight::MEDIUM)
+                                })
                                 .map(|this| {
                                     if has_overlay {
                                         this.on_prepaint(tooltip.track_bounds())

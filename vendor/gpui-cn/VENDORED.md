@@ -19,7 +19,8 @@ Local changes (each changed file says so at its top):
   `TerminalState::search`, `search_step`, `search_info` in `state.rs`; highlights drawn in
   `element.rs`.
 - `src/dialog.rs`: `Dialog::top` is public (the palette rests near the top like `CommandDialog`).
-- `src/tabs.rs`: `Tabs::pill` (rounded tabs, no outline, shoulders, separators or hairline).
+- `src/tabs.rs`: `Tabs::pill` (rounded tabs, no outline, shoulders, separators or hairline; the
+  selected one has a stronger fill, a medium label and a line in the ring color under it).
 - `src/root.rs`: `RootLayer::decorate` paints no background when the window draws its own decorations (it filled the shadow margin, a band round the window).
 - `src/tabs.rs`: `Tabs::window_drag` (the empty room after the last control moves the window, double-click zooms, right-click opens the window menu; for a strip heading a client-decorated window).
 - `Cargo.toml`: the crate's own tests turn its `test-support` on (tests/input.rs needs it).
