@@ -29,7 +29,7 @@ use crate::config::{self, FilesState, Settings, WorkspaceState};
 use crate::hosts::{HostEntry, machines_with_hosts, parse_hosts, shown_by_default};
 use crate::i18n::t;
 use crate::keys::{Action, Keymap};
-use crate::machines::{ConnState, MachineSpec, StartChoice, after_reconnect, start_choice, state_target, status_line};
+use crate::machines::{ConnState, MachineSpec, Offer, StartChoice, after_reconnect, offer, start_choice, start_error_text, state_target, status_line};
 use crate::palette::{PaletteAction, PaletteContext, PaletteEntry, PaletteSession, Sub, palette_entries, session_name};
 use crate::file_panel::{FilePanel, PanelEvent};
 use crate::dock::{Docks, Frame, Layout, Panel, Rect, Side};
@@ -63,11 +63,17 @@ struct Learned {
 
 type Connected = (Arc<Control>, Vec<SessionInfo>, Learned);
 
+struct ConnectFailure {
+    why: String,
+    /// Nothing listens there (see `ConnectError::no_server`).
+    no_server: bool,
+}
+
 /// Connects, lists the sessions (and, with `want_hosts`, the server's Rex hosts) and
 /// subscribes to every session's events. Blocks.
-fn connect(endpoint: rex_proto::transport::Endpoint, want_hosts: bool) -> Result<Connected, String> {
-    let control = Control::connect(endpoint, "rexa-desktop").map_err(|e| e.to_string())?;
-    let list = control.call("session.list", json!({})).map_err(|e| e.to_string())?;
+fn connect(endpoint: rex_proto::transport::Endpoint, want_hosts: bool) -> Result<Connected, ConnectFailure> {
+    let control = Control::connect(endpoint, "rexa-desktop").map_err(|e| ConnectFailure { why: e.to_string(), no_server: e.no_server() })?;
+    let list = control.call("session.list", json!({})).map_err(|e| ConnectFailure { why: e.to_string(), no_server: false })?;
     let sessions = list["sessions"]
         .as_array()
         .into_iter()
@@ -167,6 +173,11 @@ struct Machine {
     conn: ConnState,
     /// Its last liveness probe went unanswered (it may be gone).
     unresponsive: bool,
+    /// It is this computer's own server, and nothing listens on its socket.
+    no_server: bool,
+    /// That server is being started, and why the last try to start it failed.
+    starting: bool,
+    start_error: Option<String>,
     /// What its server said about itself, and its Rex hosts (not loaded for a host).
     host_id: Option<String>,
     hosts: Vec<HostEntry>,
@@ -175,7 +186,25 @@ struct Machine {
 
 impl Machine {
     fn new(spec: MachineSpec) -> Self {
-        Machine { spec, control: None, model: SessionModel::default(), conn: ConnState::Connecting, unresponsive: false, host_id: None, hosts: Vec::new(), tasks: Vec::new() }
+        Machine { spec, control: None, model: SessionModel::default(), conn: ConnState::Connecting, unresponsive: false, no_server: false, starting: false, start_error: None, host_id: None, hosts: Vec::new(), tasks: Vec::new() }
+    }
+
+    /// Whether this app can start the server: the user's own one on this computer.
+    fn can_start(&self) -> bool {
+        self.spec.local && self.spec.endpoint.is_platform_default()
+    }
+
+    fn offer(&self) -> Offer {
+        offer(&self.conn, self.unresponsive, self.no_server, self.starting)
+    }
+
+    /// What the sidebar says under it; nothing when it is connected.
+    fn status(&self) -> Option<String> {
+        match self.offer() {
+            Offer::Starting => Some(t("starting the Rex server…", "正在启动 Rex server…").into()),
+            Offer::Start => Some(self.start_error.clone().unwrap_or_else(|| t("Rex server isn't running", "Rex server 未运行").into())),
+            _ => self.conn.status(self.unresponsive),
+        }
     }
 }
 
@@ -566,16 +595,57 @@ impl Workspace {
         }
     }
 
+    /// The Start button: starts this computer's own Rex server, then connects to it.
+    fn start_local_server(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.machine_mut(&key).filter(|m| m.offer() == Offer::Start) else { return };
+        m.starting = true;
+        m.start_error = None;
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { rex_proto::local_server::start() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(m) = this.machine_mut(&key) else { return };
+                m.starting = false;
+                match result {
+                    // It may have reconnected by itself meanwhile, or be about to: connecting
+                    // anew also lists the new server's sessions.
+                    Ok(()) => this.connect_machine(key, window, cx),
+                    Err(e) => m.start_error = Some(start_error_text(&e)),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The button `m`'s state calls for, in the sidebar and in the banner over the terminals.
+    fn offer_button(&self, m: &Machine, id: &str, cx: &mut Context<Self>) -> Option<Button> {
+        let key = m.spec.key.clone();
+        let b = Button::new(SharedString::from(format!("{id}-{key}"))).size(ButtonSize::Xs);
+        Some(match m.offer() {
+            Offer::Nothing => return None,
+            Offer::Reconnect => b
+                .icon(IconName::RefreshCw)
+                .label(t("Reconnect now", "立即重连"))
+                .on_click(cx.listener(move |this, _, window, cx| this.reconnect_machine(key.clone(), window, cx))),
+            Offer::Start => b
+                .icon(IconName::Play)
+                .label(t("Start Rex server", "启动 Rex server"))
+                .on_click(cx.listener(move |this, _, window, cx| this.start_local_server(key.clone(), window, cx))),
+            Offer::Starting => b.icon(IconName::Play).label(t("Starting…", "正在启动…")).disabled(true),
+        })
+    }
+
     fn machine_connected(
         &mut self,
         key: &str,
-        result: Result<Connected, String>,
+        result: Result<Connected, ConnectFailure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(m) = self.machine_mut(key) else { return };
         match result {
-            Err(why) => {
+            Err(ConnectFailure { why, no_server }) => {
+                m.no_server = no_server && m.can_start();
                 m.conn = ConnState::Failed(why.clone());
                 // The machine to start on can't be reached: start on the first that can.
                 if let Some(s) = &mut self.start
@@ -596,6 +666,8 @@ impl Workspace {
             }
             Ok((control, sessions, learned)) => {
                 m.conn = ConnState::Connected;
+                m.no_server = false;
+                m.start_error = None;
                 m.host_id = learned.host_id;
                 m.hosts = learned.hosts;
                 let previous = m.model.current.take();
@@ -1214,10 +1286,15 @@ impl Workspace {
             Some("rexa_responsive") => m.unresponsive = false,
             Some("rexa_reconnecting") => {
                 m.unresponsive = false;
+                m.no_server = false;
+                m.start_error = None;
                 m.conn = ConnState::Reconnecting;
             }
+            Some("rexa_reconnect_failed") => m.no_server = ev["no_server"] == true && m.can_start(),
             Some("rexa_reconnected") => {
                 m.unresponsive = false;
+                m.no_server = false;
+                m.start_error = None;
                 m.conn = ConnState::Connected;
                 if ev["resumed"] != true
                     && m.spec.parent.is_none()
@@ -3344,20 +3421,13 @@ impl Workspace {
                     );
             }
             list = list.child(header);
-            if let Some(s) = m.conn.status(m.unresponsive) {
-                list = list.child(div().pl(px(NAME_INDENT)).pr_2().pb_1().text_xs().text_color(rgb(p.muted)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(s));
+            if let Some(s) = m.status() {
+                let tip = SharedString::from(s.clone());
+                let row = div().id(SharedString::from(format!("machine-status-{key}"))).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx));
+                list = list.child(row.pl(px(NAME_INDENT)).pr_2().pb_1().text_xs().text_color(rgb(p.muted)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(s));
             }
-            if matches!(m.conn, ConnState::Failed(_) | ConnState::Reconnecting) || m.unresponsive {
-                let k = key.clone();
-                list = list.child(
-                    div().pl(px(NAME_INDENT)).pb_1().child(
-                        Button::new(SharedString::from(format!("retry-{key}")))
-                            .size(ButtonSize::Xs)
-                            .icon(IconName::RefreshCw)
-                            .label(t("Reconnect now", "立即重连"))
-                            .on_click(cx.listener(move |this, _, window, cx| this.reconnect_machine(k.clone(), window, cx))),
-                    ),
-                );
+            if let Some(b) = self.offer_button(m, "retry", cx) {
+                list = list.child(div().pl(px(NAME_INDENT)).pb_1().child(b));
             }
             for s in m.model.sessions.iter().filter(|_| !folded) {
                 let (k, id) = (key.clone(), s.id.clone());
@@ -3645,10 +3715,11 @@ impl Workspace {
         let m = self.shown_machine()?;
         let text = match &m.conn {
             ConnState::Connected => return None,
+            _ if matches!(m.offer(), Offer::Start | Offer::Starting) => m.status()?,
             ConnState::Reconnecting => t("Connection lost. Reconnecting…", "连接已断开,正在重连…").to_string(),
             other => other.text()?,
         };
-        let key = m.spec.key.clone();
+        let button = self.offer_button(m, "banner", cx);
         let ui = crate::theme::ui();
         Some(
             div()
@@ -3674,9 +3745,7 @@ impl Workspace {
                         .shadow_lg()
                         .max_w(px(720.))
                         .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} — {text}", m.spec.name)))
-                        .child(Button::new("banner-reconnect").flex_none().primary().size(ButtonSize::Xs).label(t("Reconnect now", "立即重连")).on_click(cx.listener(
-                            move |this, _, window, cx| this.reconnect_machine(key.clone(), window, cx),
-                        ))),
+                        .children(button.map(|b| b.flex_none().primary())),
                 ),
         )
     }
@@ -4268,7 +4337,7 @@ impl Render for Workspace {
         .size_full();
         let prefix_text = format!("{} {}", self.keymap.prefix().display(), t("… (press a key: c new tab, % split, z zoom, : palette)", "…(再按一个键:c 新 tab、% 分屏、z 放大、: 命令面板)"));
         let prefix = self.prefix.then_some(prefix_text.as_str());
-        let conn = self.shown_machine().and_then(|m| m.conn.status(m.unresponsive).map(|s| format!("{}: {s}", m.spec.name)));
+        let conn = self.shown_machine().and_then(|m| m.status().map(|s| format!("{}: {s}", m.spec.name)));
         let status = status_line(prefix, self.banner.as_deref(), conn.as_deref(), &self.notices);
         let ui = crate::theme::ui();
         let center = div()

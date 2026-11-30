@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod data;
+pub mod local_server;
 pub mod scan;
 #[cfg(feature = "test-hooks")]
 pub mod testing;

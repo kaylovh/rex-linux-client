@@ -274,3 +274,14 @@ fn new_client_hook_gives_unresumed_reconnect() {
     let ev = next_event(&rx, "rexa_reconnected", Duration::from_secs(10)).expect("no rexa_reconnected");
     assert_eq!(ev["resumed"], false);
 }
+
+#[test]
+fn reconnecting_says_the_server_is_gone() {
+    let Some(srv) = TestServer::start() else { return };
+    let ctl = Control::connect(srv.endpoint.clone(), "rexa-desktop-test").unwrap();
+    let rx = ctl.events();
+    drop(srv);
+    let ev = next_event(&rx, "rexa_reconnect_failed", Duration::from_secs(10)).expect("no rexa_reconnect_failed");
+    assert_eq!(ev["no_server"], true);
+    ctl.close();
+}

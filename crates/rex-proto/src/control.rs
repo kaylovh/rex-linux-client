@@ -47,6 +47,13 @@ impl std::fmt::Display for ConnectError {
 }
 impl std::error::Error for ConnectError {}
 
+impl ConnectError {
+    /// Nothing listens on the socket: it is missing, or left over from a server that ended.
+    pub fn no_server(&self) -> bool {
+        matches!(self, ConnectError::Io(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
+    }
+}
+
 impl From<io::Error> for ConnectError {
     fn from(e: io::Error) -> Self {
         ConnectError::Io(e)
@@ -291,7 +298,9 @@ impl Control {
     /// Pushed events (the `payload` of each event message: `{"type": name, "payload": ...}`;
     /// session events also carry `session_id`),
     /// plus `rexa_unresponsive` / `rexa_responsive` (a probe went unanswered / traffic is back),
-    /// `rexa_reconnecting`, `rexa_reconnected` and `rexa_disconnected`.
+    /// `rexa_reconnecting`, `rexa_reconnect_failed` (with `no_server`, see
+    /// [`ConnectError::no_server`]; sent again only when that changes), `rexa_reconnected` and
+    /// `rexa_disconnected`.
     pub fn events(&self) -> async_channel::Receiver<Value> {
         self.events_rx.clone()
     }
@@ -390,6 +399,7 @@ impl Control {
     fn reconnect(&self) -> Option<WsReader> {
         self.emit(json!({"type": "rexa_reconnecting"}));
         let mut delay = Duration::from_millis(200);
+        let mut told = None;
         while !self.closing.load(Ordering::Acquire) {
             // In small steps, so "reconnect now" and close() don't wait out the backoff.
             let until = Instant::now() + delay;
@@ -405,7 +415,12 @@ impl Control {
             let token = self.token.lock().unwrap().clone();
             let w = match handshake(&self.ep, &self.name, Some(&token)) {
                 Ok(w) => w,
-                Err(_) => {
+                Err(e) => {
+                    let no_server = e.no_server();
+                    if told != Some(no_server) {
+                        told = Some(no_server);
+                        self.emit(json!({"type": "rexa_reconnect_failed", "no_server": no_server}));
+                    }
                     delay = (delay * 2).min(Duration::from_secs(5));
                     continue;
                 }
@@ -459,6 +474,23 @@ fn flatten_event(ev: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_and_stale_sockets_mean_no_server() {
+        let path = std::env::temp_dir().join(format!("rexa-no-server-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let fails = || match Control::connect(Endpoint::Unix(path.clone()), "t") {
+            Ok(_) => panic!("connected"),
+            Err(e) => e,
+        };
+        assert!(fails().no_server(), "missing");
+        // Dropping the listener leaves the file behind, as a killed server does.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(fails().no_server(), "stale");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!ConnectError::Io(io::ErrorKind::PermissionDenied.into()).no_server());
+        assert!(!ConnectError::NoWelcome("x".into()).no_server());
+    }
 
     #[test]
     fn second_miss_drops() {
