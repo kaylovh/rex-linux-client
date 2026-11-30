@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use rex_proto::control::Control;
 use rex_proto::testing::TestServer;
-use rexterm::rex::{BlockRef, RexSource, attach, recover};
+use rexterm::rex::{BlockRef, RexSource, attach, recover, upload};
 use rexterm::terminal::input::KeyInput;
 use rexterm::terminal::{FrameHandle, FrameSink, FrameSource, StartOptions, TerminalInput, TerminalSnapshot, Viewport};
 use serde_json::json;
@@ -94,6 +94,23 @@ fn ime_text_reaches_program_in_order() {
     wait_for(&r, "中文测试 twice (typed and echoed by cat)", |s| s.frame.text().matches("中文测试").count() >= 2);
     let cap = srv.rex(&["capture", "-s", &sid]);
     assert!(cap.contains("中文测试"), "{cap}");
+}
+
+#[test]
+fn an_uploaded_file_arrives_and_its_path_is_typed() {
+    let Some(srv) = TestServer::start() else { return };
+    let ctl = Control::connect(srv.endpoint.clone(), "rexa-desktop-test").unwrap();
+    let (sid, bid) = session(&ctl, Some(&["cat"]));
+    let r = start(&srv, &ctl, &sid, &bid);
+    let block = BlockRef { endpoint: srv.endpoint.clone(), control: ctl.clone(), session_id: sid, block_id: bid };
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    upload(&block, "shot-of-it.png", &bytes).unwrap();
+    let s = wait_for(&r, "the typed path", |s| s.frame.text().replace('\n', "").contains("shot-of-it.png"));
+    // A long path wraps.
+    let text = s.frame.text().replace('\n', "");
+    let path = text.split_whitespace().find(|w| w.contains("shot-of-it.png")).unwrap().trim_matches('\'').to_string();
+    assert_eq!(std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")), bytes);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

@@ -537,9 +537,57 @@ pub fn is_save(ks: &Keystroke) -> bool {
     main && !m.shift && !m.alt && ks.key == "s"
 }
 
+/// A key that pastes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PasteKey {
+    /// The terminal's own (Ctrl-Shift-V, Cmd-V).
+    Paste,
+    /// Ctrl-V, which programs such as Claude Code take as "read the clipboard".
+    Program,
+}
+
+pub fn paste_key(ks: &Keystroke) -> Option<PasteKey> {
+    let m = &ks.modifiers;
+    if ks.key != "v" || m.alt {
+        return None;
+    }
+    match (m.control, m.shift, m.platform) {
+        (true, false, false) => Some(PasteKey::Program),
+        (true, true, false) if !cfg!(target_os = "macos") => Some(PasteKey::Paste),
+        (false, false, true) if cfg!(target_os = "macos") => Some(PasteKey::Paste),
+        _ => None,
+    }
+}
+
+/// Whether the key sends the clipboard's image. A program on this computer reads the clipboard
+/// itself at Ctrl-V; one elsewhere can't. In an editor Ctrl-V is something else.
+pub fn sends_image(key: PasteKey, here: bool, program: Option<&str>) -> bool {
+    const EDITORS: [&str; 11] = ["vi", "vim", "nvim", "view", "vimdiff", "emacs", "nano", "hx", "helix", "kak", "micro"];
+    let program = program.and_then(|p| p.split_whitespace().next()).map(|p| p.rsplit('/').next().unwrap_or(p));
+    match key {
+        PasteKey::Paste => true,
+        PasteKey::Program => !here && !program.is_some_and(|p| EDITORS.contains(&p)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_is_sent_where_the_program_cannot_read_the_clipboard() {
+        let ctrl_v = paste_key(&Keystroke::parse("ctrl-v").unwrap());
+        assert_eq!(ctrl_v, Some(PasteKey::Program));
+        let paste = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-shift-v" };
+        assert_eq!(paste_key(&Keystroke::parse(paste).unwrap()), Some(PasteKey::Paste));
+        assert_eq!(paste_key(&Keystroke::parse("ctrl-alt-v").unwrap()), None);
+        assert_eq!(paste_key(&Keystroke::parse("v").unwrap()), None);
+        assert!(sends_image(PasteKey::Program, false, Some("claude")));
+        assert!(sends_image(PasteKey::Program, false, None));
+        assert!(!sends_image(PasteKey::Program, true, Some("claude")));
+        assert!(!sends_image(PasteKey::Program, false, Some("nvim notes.md")));
+        assert!(sends_image(PasteKey::Paste, true, Some("zsh")));
+    }
     use std::collections::BTreeMap;
 
     fn ks(s: &str) -> Keystroke {

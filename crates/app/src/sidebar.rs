@@ -9,6 +9,12 @@ pub fn toggle(folded: &mut BTreeSet<String>, key: &str) {
     }
 }
 
+/// What a session named `was` is to be called after `typed` was entered; none to leave it.
+pub fn new_name(typed: &str, was: &str) -> Option<String> {
+    let name = typed.trim();
+    (!name.is_empty() && name != was).then(|| name.to_string())
+}
+
 /// What a session's row shows before its name.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mark {
@@ -41,6 +47,13 @@ mod tests {
         toggle(&mut f, "mac");
         toggle(&mut f, "local");
         assert_eq!(f.into_iter().collect::<Vec<_>>(), ["mac"]);
+    }
+
+    #[test]
+    fn a_blank_or_unchanged_name_is_no_rename() {
+        assert_eq!(new_name(" build ", "dusty-river"), Some("build".into()));
+        assert_eq!(new_name("  ", "dusty-river"), None);
+        assert_eq!(new_name("dusty-river ", "dusty-river"), None);
     }
 
     #[test]

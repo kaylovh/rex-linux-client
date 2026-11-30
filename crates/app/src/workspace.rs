@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_cn::{
-    Button, ButtonSize, CommandEvent, Command as CommandList, CommandItem, CommandState, Dialog, Input,
-    Tab, Tabs, TabsEvent, TabsState,
+    Button, ButtonSize, CommandEvent, Command as CommandList, CommandItem, CommandState, ContextMenu, Dialog, Input,
+    MenuEntry, MenuItem, MenuState, Tab, Tabs, TabsEvent, TabsState,
 };
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::assets::IconName;
@@ -20,7 +20,7 @@ use rex_client::layout::{Direction, WindowLayout, window_layout};
 use rex_client::model::{Effect, SessionInfo, SessionModel, Status};
 use rex_client::prefix::{Command, Dir, prefix_command};
 use rex_proto::control::Control;
-use rexterm::rex::{BlockRef, RexEvent, RexSource, attach, is_transient, keys::to_rex_key, recover};
+use rexterm::rex::{BlockRef, RexEvent, RexSource, attach, is_transient, keys::to_rex_key, recover, upload};
 use rexterm::terminal::input::KeyInput;
 use rexterm::terminal::{Terminal, TerminalState};
 use serde_json::{Value, json};
@@ -298,6 +298,15 @@ enum DockDrag {
     Move { panel: Panel, from: (f32, f32), at: (f32, f32), moved: bool, from_bar: bool },
 }
 
+/// A session's name being edited in the list.
+struct Renaming {
+    machine: String,
+    session: String,
+    was: String,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 pub struct Workspace {
     machines: Vec<Machine>,
     /// The machine whose session is shown.
@@ -314,6 +323,11 @@ pub struct Workspace {
     tabs: Entity<TabsState>,
     /// A tab's name is being edited (the terminal must not take the focus).
     tab_renaming: bool,
+    /// The session renamed in the list.
+    renaming: Option<Renaming>,
+    /// The session list's right-click menu, and the session it was opened on.
+    session_menu: Entity<MenuState>,
+    menu_session: Option<(String, String)>,
     /// A message for the whole window (connecting, failed).
     banner: Option<String>,
     /// Standing warnings (a broken settings file, skipped machines), until clicked away or the settings are saved.
@@ -464,6 +478,9 @@ impl Workspace {
             panes: PaneSet::default(),
             tabs: tabs.clone(),
             tab_renaming: false,
+            renaming: None,
+            session_menu: cx.new(MenuState::new),
+            menu_session: None,
             banner: None,
             notices: init.notices,
             saved: (init.state.machine.clone(), init.state.session.clone()),
@@ -950,7 +967,7 @@ impl Workspace {
     /// Focuses the server's focused block, or the workspace itself when that isn't a live
     /// terminal, so shortcuts keep working.
     fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.read(cx).renaming().is_some() {
+        if self.tabs.read(cx).renaming().is_some() || self.renaming.is_some() || window.has_active_prompt() {
             return;
         }
         match self.focused_block.as_deref().and_then(|b| self.panes.terminal(b)) {
@@ -1587,6 +1604,22 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        // A question takes every key.
+        if window.has_active_prompt() {
+            self.prefix = false;
+            return;
+        }
+        // So does a session's name being edited.
+        if let Some(r) = &self.renaming
+            && r.input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.prefix = false;
+            if ev.keystroke.key == "escape" {
+                self.end_rename(false, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         // A dialog takes every key: typing a name must not start commands.
         let search_focused = match &self.modal {
             Modal::Search { input, .. } => Some(input.read(cx).focus_handle(cx).is_focused(window)),
@@ -1648,7 +1681,54 @@ impl Workspace {
         if let Some(a) = self.keymap.lookup(ks) {
             self.run_action(a, window, cx);
             cx.stop_propagation();
+            return;
         }
+        if self.paste_image(ks, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Sends the clipboard's image to the focused terminal's machine, which types its path
+    /// there; false leaves the key to the terminal.
+    fn paste_image(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(key) = crate::keys::paste_key(ks) else { return false };
+        let Some(id) = self.focused_block.clone() else { return false };
+        if !self.panes.terminal(&id).is_some_and(|t| t.read(cx).focus_handle().is_focused(window)) {
+            return false;
+        }
+        let program = self.shown_machine().and_then(|m| m.model.captions.get(&id)).and_then(|c| c.program.clone());
+        if !crate::keys::sends_image(key, self.block_is_here(&id), program.as_deref()) {
+            return false;
+        }
+        let Some(item) = cx.read_from_clipboard() else { return false };
+        let Some(image) = item.entries().iter().find_map(|e| match e {
+            ClipboardEntry::Image(i) => Some(i.clone()),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if item.text().is_some_and(|t| !t.is_empty()) {
+            return false;
+        }
+        let Some(block) = self.block_ref(&id) else { return false };
+        let name = format!("pasted-image.{}", image.format.extension());
+        let sent = cx.background_executor().spawn(async move { upload(&block, &name, &image.bytes) });
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            if let Err(e) = sent.await {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.notices.push(format!("{} {e}", t("The image couldn't be pasted:", "图片粘贴失败:")));
+                    cx.notify();
+                });
+            }
+        }));
+        true
+    }
+
+    /// Whether the block's programs run on this computer.
+    fn block_is_here(&self, block: &str) -> bool {
+        let (Some(m), Some(sid)) = (self.shown_machine(), self.sid()) else { return false };
+        let host = self.layout.panes.iter().find(|p| p.block_id == block).map(|p| p.host_id.clone()).filter(|h| !h.is_empty());
+        matches!(source_for_block(host.as_deref(), self.local_host_id().as_deref(), &m.spec, m.host_id.as_deref(), &sid, block), Source::Local)
     }
 
     /// Runs what a shortcut is bound to.
@@ -2076,6 +2156,59 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Edits a session's name in its row.
+    fn rename_in_list(&mut self, machine: String, session: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.machine(&machine).filter(|m| m.conn == ConnState::Connected) else { return };
+        let Some(was) = m.model.sessions.iter().find(|s| s.id == session).map(|s| session_name(&s.id, &s.label)) else { return };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(was.clone()));
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => this.end_rename(true, window, cx),
+            InputEvent::Change | InputEvent::Focus => {}
+        });
+        self.renaming = Some(Renaming { machine, session, was, input, _sub: sub });
+        cx.notify();
+    }
+
+    /// Ends the edit in the list; `apply` keeps the new name.
+    fn end_rename(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.renaming.take() else { return };
+        let name = crate::sidebar::new_name(&r.input.read(cx).value(), &r.was);
+        if let (true, Some(label)) = (apply, name)
+            && let Some(c) = self.machine(&r.machine).and_then(|m| m.control.clone())
+        {
+            c.send("session.set_label", json!({"session_id": r.session, "label": label}));
+        }
+        // Elsewhere already, after a click: the focus stays there.
+        if r.input.read(cx).focus_handle(cx).is_focused(window) {
+            self.focus_terminal(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The right-click menu of the session it was opened on.
+    fn session_menu_items(&mut self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+        let Some((machine, session)) = self.menu_session.take() else { return Vec::new() };
+        if self.machine(&machine).is_none_or(|m| m.conn != ConnState::Connected) {
+            return Vec::new();
+        }
+        let this = cx.weak_entity();
+        let act = move |f: fn(&mut Self, String, String, &mut Window, &mut Context<Self>)| {
+            let (this, machine, session) = (this.clone(), machine.clone(), session.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| f(this, machine.clone(), session.clone(), window, cx));
+            }
+        };
+        vec![
+            MenuItem::new("rename-session", t("Rename", "重命名")).icon(IconName::Pencil).on_select(act(Self::rename_in_list)).into(),
+            MenuEntry::Separator,
+            MenuItem::new("close-session", t("Close session", "关闭 session")).icon(IconName::X).destructive().on_select(act(Self::close_session)).into(),
+        ]
+    }
+
     fn open_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(machine), Some(session)) = (self.shown.clone(), self.sid()) else { return };
         let current = self.shown_machine().and_then(|m| m.model.sessions.iter().find(|s| s.id == session)).map(|s| s.label.clone()).unwrap_or_default();
@@ -2171,10 +2304,11 @@ impl Workspace {
                 .items_center()
                 .gap_1()
                 .p_1()
-                .bg(rgb(crate::theme::ui().elevated))
+                .bg(rgb(crate::style::palette().card))
                 .border_1()
-                .border_color(rgb(crate::theme::ui().border))
-                .rounded_md()
+                .border_color(rgb(crate::style::palette().line))
+                .rounded_xl()
+                .shadow_lg()
                 .occlude()
                 .child(div().flex_1().child(Input::new(input)))
                 .child(div().w(px(80.)).text_sm().text_color(rgb(crate::theme::ui().muted)).child(count))
@@ -2604,7 +2738,7 @@ impl Workspace {
                 let Ok(answer) = this.update_in(cx, |_, window, cx| {
                     let names = found.iter().filter(|f| f.2).map(|f| f.1.clone()).collect::<Vec<_>>();
                     window.prompt(
-                        PromptLevel::Warning,
+                        PromptLevel::Critical,
                         t("Already there at the target:", "目标位置已有同名项:"),
                         Some(&crate::preview::unsaved_summary(&names)),
                         &[
@@ -3138,7 +3272,7 @@ impl Workspace {
                             .rounded_xl()
                             .overflow_hidden()
                             .border_1()
-                            .border_color(rgb(crate::theme::ui().border))
+                            .border_color(rgb(crate::style::palette().line))
                             .shadow_2xl()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(view.clone()),
@@ -3171,8 +3305,8 @@ impl Workspace {
                 let mut footer = div().flex().gap_2();
                 if connected {
                     footer = footer
-                        .child(Button::new("info-refresh").label(t("Refresh", "刷新")).on_click(cx.listener(move |this, _, window, cx| this.load_server_info(k1.clone(), window, cx))))
-                        .child(Button::new("info-reload").label(t("Reload config", "重新加载配置")).on_click(cx.listener(move |this, _, window, cx| this.reload_config(k2.clone(), window, cx))));
+                        .child(Button::new("info-refresh").outline().label(t("Refresh", "刷新")).on_click(cx.listener(move |this, _, window, cx| this.load_server_info(k1.clone(), window, cx))))
+                        .child(Button::new("info-reload").outline().label(t("Reload config", "重新加载配置")).on_click(cx.listener(move |this, _, window, cx| this.reload_config(k2.clone(), window, cx))));
                 }
                 footer = footer.child(Button::new("info-close").primary().label(t("Close", "关闭")).on_click(cx.listener(|this, _, window, cx| {
                     this.modal = Modal::None;
@@ -3230,7 +3364,7 @@ impl Workspace {
                 let label = if upload { t("Folder there", "目标目录") } else { t("Save to", "保存到") };
                 let mut folder_row = div().flex().items_center().gap_1().child(div().w(px(90.)).child(label)).child(div().flex_1().child(Input::new(folder)));
                 if !upload {
-                    folder_row = folder_row.child(Button::new("xfer-browse").size(ButtonSize::Xs).label(t("Browse…", "浏览…")).on_click(cx.listener(|this, _, window, cx| {
+                    folder_row = folder_row.child(Button::new("xfer-browse").outline().size(ButtonSize::Xs).label(t("Browse…", "浏览…")).on_click(cx.listener(|this, _, window, cx| {
                         let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
                         this.tasks.push(cx.spawn_in(window, async move |this, cx| {
                             if let Ok(Ok(Some(mut paths))) = picked.await
@@ -3250,7 +3384,7 @@ impl Workspace {
                 let footer = div()
                     .flex()
                     .gap_2()
-                    .child(Button::new("xfer-cancel").label(t("Cancel", "取消")).on_click(cx.listener(|this, _, window, cx| {
+                    .child(Button::new("xfer-cancel").outline().label(t("Cancel", "取消")).on_click(cx.listener(|this, _, window, cx| {
                         this.modal = Modal::None;
                         this.focus_terminal(window, cx);
                         cx.notify();
@@ -3297,7 +3431,7 @@ impl Workspace {
                         div()
                             .flex()
                             .gap_2()
-                            .child(Button::new("rename-cancel").label(t("Cancel", "取消")).on_click(cx.listener(|this, _, window, cx| this.finish_rename(false, window, cx))))
+                            .child(Button::new("rename-cancel").outline().label(t("Cancel", "取消")).on_click(cx.listener(|this, _, window, cx| this.finish_rename(false, window, cx))))
                             .child(
                                 Button::new("rename-ok")
                                     .primary()
@@ -3326,7 +3460,7 @@ impl Workspace {
     }
 
     /// The session list: machines that fold, their sessions indented under them.
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> ContextMenu {
         let p = crate::style::palette();
         let hints = self.session_hints();
         let mut list = div().id("sessions-list").size_full().overflow_y_scroll().flex().flex_col().gap_0p5().px_2().pb_2();
@@ -3430,7 +3564,14 @@ impl Workspace {
                 list = list.child(div().pl(px(NAME_INDENT)).pb_1().child(b));
             }
             for s in m.model.sessions.iter().filter(|_| !folded) {
+                if let Some(r) = self.renaming.as_ref().filter(|r| r.machine == key && r.session == s.id) {
+                    list = list.child(
+                        div().flex_none().h(px(30.)).pl(px(NAME_INDENT - 8.)).flex().items_center().child(Input::new(&r.input).cleanable(false).h(px(26.)).w_full()),
+                    );
+                    continue;
+                }
                 let (k, id) = (key.clone(), s.id.clone());
+                let (rk, rid) = (key.clone(), s.id.clone());
                 let selected = shown && m.model.current.as_deref() == Some(s.id.as_str());
                 let group = SharedString::from(format!("session-row-{key}-{}", s.id));
                 let status = match m.model.session_status(&s.id) {
@@ -3455,7 +3596,17 @@ impl Workspace {
                     .h(px(30.))
                     .text_sm()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| this.open(k.clone(), id.clone(), window, cx)))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() == 2 {
+                            this.rename_in_list(k.clone(), id.clone(), window, cx);
+                        } else if ev.click_count() < 2 {
+                            this.open(k.clone(), id.clone(), window, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, _| this.menu_session = Some((rk.clone(), rid.clone()))),
+                    )
                     // The mark sits under the machine's icon, the name under its name.
                     .child(div().flex_none().size(px(16.)).flex().items_center().justify_center().children(mark))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(session_name(&s.id, &s.label)))
@@ -3501,7 +3652,11 @@ impl Workspace {
             );
         }
         list = list.child(action("sidebar-add-host", IconName::Globe, t("Add Remote Host…", "添加远程主机…"), None).on_click(cx.listener(|this, _, window, cx| this.add_remote_host(window, cx))));
-        list
+        let this = cx.weak_entity();
+        ContextMenu::new("session-menu", &self.session_menu)
+            .size_full()
+            .items(move |_, cx| this.update(cx, |this, cx| this.session_menu_items(cx)).unwrap_or_default())
+            .child(list)
     }
 
     /// The top of the window: window buttons (when the app draws its own decorations), the
@@ -4265,7 +4420,7 @@ impl Workspace {
                 .rounded_sm()
                 .text_sm()
                 .text_color(rgb(if on { ui.accent } else { ui.text }))
-                .hover(|s| s.bg(rgb(ui.hover)))
+                .hover(|s| s.bg(rgb(crate::style::palette().card_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -4278,18 +4433,12 @@ impl Workspace {
                 )
                 .child(label)
         };
-        let mut menu = div()
+        let mut menu = crate::style::floating()
             .absolute()
             .bottom(px(30.))
             .w(px(200.))
             .p_1()
-            .flex()
-            .flex_col()
             .occlude()
-            .bg(rgb(ui.elevated))
-            .border_1()
-            .border_color(rgb(ui.border))
-            .rounded_md()
             .child(div().px_2().py_0p5().text_xs().text_color(rgb(ui.muted)).child(Self::panel_name(p)));
         menu = if current == Side::Left { menu.left(px(4.)) } else { menu.right(px(4.)) };
         for (side, label) in [(Side::Left, t("Dock left", "停靠到左侧")), (Side::Right, t("Dock right", "停靠到右侧")), (Side::Bottom, t("Dock bottom", "停靠到底部"))] {
@@ -4317,6 +4466,14 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_preview_dock(cx);
+        // The row whose name is edited is gone from the list: so is the edit.
+        if let Some(r) = &self.renaming
+            && (self.folded.contains(&r.machine)
+                || !self.docks.is_open(Panel::Sessions)
+                || !self.machine(&r.machine).is_some_and(|m| m.model.sessions.iter().any(|s| s.id == r.session)))
+        {
+            self.end_rename(false, window, cx);
+        }
         let f = self.frame(window);
         let lay = self.docks.layout(f.w, f.h);
         let insets = self.frame_insets.clone();

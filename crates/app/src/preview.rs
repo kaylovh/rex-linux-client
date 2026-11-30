@@ -467,7 +467,7 @@ impl PreviewPanel {
             }
             Err(SaveError::Changed { .. }) => {
                 let answer = window.prompt(
-                    PromptLevel::Warning,
+                    PromptLevel::Critical,
                     t_("The file changed on disk since you opened it.", "文件在你打开之后被修改过。"),
                     Some(path),
                     &[
@@ -505,7 +505,7 @@ impl PreviewPanel {
                 };
                 let detail = format!("{why}\n{}", t_("Write over the file directly? A copy of its current contents is kept on this computer first.", "直接覆盖写入?写入前会先在本机保存一份当前内容的备份。"));
                 let answer = window.prompt(
-                    PromptLevel::Warning,
+                    PromptLevel::Critical,
                     t_("Write in place?", "直接覆盖写入?"),
                     Some(&detail),
                     &[PromptButton::Ok(t_("Write in place", "直接写入").into()), PromptButton::Cancel(t_("Cancel", "取消").into())],

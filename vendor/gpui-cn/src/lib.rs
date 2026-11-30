@@ -144,7 +144,7 @@ pub use spinner::Spinner;
 pub use switch::Switch;
 pub use tabs::{Tab, Tabs, TabsEvent, TabsState};
 pub use tag::{Tag, TagVariant};
-pub use theme::{
+pub use theme::{FloatingColors, 
     ActiveTheme, MetricTokens, ReduceMotion, Theme, ThemeConfig, ThemeMode, ThemeScope, ThemeTokens,
 };
 pub use theme_mode_picker::ThemeModePicker;
