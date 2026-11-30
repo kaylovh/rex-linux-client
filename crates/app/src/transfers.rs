@@ -10,6 +10,9 @@ pub type TransferId = u64;
 pub enum Direction {
     Upload,
     Download,
+    Copy,
+    /// The source is removed once it arrived.
+    Move,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,10 +64,15 @@ pub struct Queue {
     next_id: TransferId,
 }
 
-/// Where a transfer writes: its machine and the target path, written one way.
+/// Where a transfer writes: its machine and the target path.
 fn place(job: &NewTransfer) -> (String, String) {
+    (job.dst_machine.clone(), one_way(&format!("{}/{}", job.dst_dir, job.dst_name)))
+}
+
+/// A path written one way.
+fn one_way(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
-    for c in job.dst_dir.split('/').chain(std::iter::once(job.dst_name.as_str())) {
+    for c in path.split('/') {
         match c {
             "" | "." => {}
             ".." => {
@@ -73,7 +81,18 @@ fn place(job: &NewTransfer) -> (String, String) {
             c => parts.push(c),
         }
     }
-    (job.dst_machine.clone(), format!("/{}", parts.join("/")))
+    format!("/{}", parts.join("/"))
+}
+
+/// Whether two transfers can't run at once: they write the same place, or one moves away
+/// what the other reads.
+fn collide(a: &NewTransfer, b: &NewTransfer) -> bool {
+    let meet = |(am, ap): &(String, String), (bm, bp): &(String, String)| am == bm && overlaps(ap, bp);
+    let source = |j: &NewTransfer| (j.src_machine.clone(), one_way(&j.src_path));
+    let moves = |j: &NewTransfer| j.direction == Direction::Move;
+    meet(&place(a), &place(b))
+        || (moves(a) && (meet(&source(a), &source(b)) || meet(&source(a), &place(b))))
+        || (moves(b) && (meet(&source(b), &source(a)) || meet(&source(b), &place(a))))
 }
 
 /// One path is the other or inside it.
@@ -114,14 +133,11 @@ impl Queue {
     /// The next queued transfer that may start now (marked running), if any: fewer than
     /// MAX_RUNNING run and none of them goes into the same place.
     pub fn next_to_start(&mut self) -> Option<TransferId> {
-        let running: Vec<(String, String)> = self.items.iter().filter(|t| t.state == State::Running).map(|t| place(&t.job)).collect();
+        let running: Vec<NewTransfer> = self.items.iter().filter(|t| t.state == State::Running).map(|t| t.job.clone()).collect();
         if running.len() >= MAX_RUNNING {
             return None;
         }
-        let t = self.items.iter_mut().find(|t| {
-            let (m, p) = place(&t.job);
-            t.state == State::Queued && !running.iter().any(|(rm, rp)| *rm == m && overlaps(rp, &p))
-        })?;
+        let t = self.items.iter_mut().find(|t| t.state == State::Queued && !running.iter().any(|r| collide(r, &t.job)))?;
         t.state = State::Running;
         t.samples.clear();
         t.speed = 0.0;
@@ -283,6 +299,25 @@ mod tests {
         let h = q.add(job_to("m", "/srv", "proj2"));
         assert_eq!(q.next_to_start(), Some(f));
         assert_eq!(q.next_to_start(), Some(h));
+    }
+
+    #[test]
+    fn a_move_waits_for_what_reads_its_source() {
+        let mv = |src: &str, dir: &str, name: &str, direction| NewTransfer { direction, src_machine: "m".into(), src_path: src.into(), ..job_to("m", dir, name) };
+        let mut q = Queue::default();
+        let a = q.add(mv("/a/f", "/b", "f", Direction::Copy));
+        let b = q.add(mv("/a/f", "/c", "f", Direction::Move));
+        let c = q.add(mv("/a/f", "/d", "f", Direction::Copy));
+        assert_eq!(q.next_to_start(), Some(a));
+        // Two copies of one file may run; the move waits.
+        assert_eq!(q.next_to_start(), Some(c));
+        q.finished(a, Ok(()));
+        assert_eq!(q.next_to_start(), None);
+        q.finished(c, Ok(()));
+        assert_eq!(q.next_to_start(), Some(b));
+        // Nor does anything go into a folder being moved away.
+        q.add(mv("/x/y", "/a/f", "y", Direction::Copy));
+        assert_eq!(q.next_to_start(), None);
     }
 
     #[test]

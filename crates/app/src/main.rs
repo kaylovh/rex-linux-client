@@ -11,6 +11,7 @@ mod confirm;
 mod desktop;
 mod dock;
 mod file_panel;
+mod folder_picker;
 mod fonts;
 mod hosts;
 mod i18n;
@@ -19,6 +20,7 @@ mod locate;
 mod machines;
 #[cfg(target_os = "macos")]
 mod macos;
+mod open_rules;
 mod palette;
 mod preview;
 mod panes;

@@ -684,6 +684,21 @@ mod tests {
     }
 
     #[test]
+    fn copies_and_moves_within_and_across_sftp() {
+        use crate::relocate::tests::move_cases;
+        use crate::transfer::tests::{copy_cases, root};
+        let (a, b) = (temp_root("same-a"), temp_root("same-b"));
+        let Some(argv) = server_argv(&a) else { return };
+        let fs = SftpFs::spawn(argv).unwrap();
+        // One connection reads and writes.
+        copy_cases(&fs, &a, &fs, &b);
+        move_cases(&fs, &temp_root("mv-a"), &fs, &temp_root("mv-b"), true);
+        let local = crate::local::LocalFs;
+        move_cases(&local, &root("mv-up-a"), &fs, &temp_root("mv-up-b"), false);
+        move_cases(&fs, &temp_root("mv-down-a"), &local, &root("mv-down-b"), false);
+    }
+
+    #[test]
     fn an_upload_cut_mid_file_resumes_byte_identical() {
         use crate::transfer::{Flow, copy_file, part_path};
         let root = temp_root("cut");

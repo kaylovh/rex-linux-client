@@ -19,6 +19,7 @@ use crate::keys::{Action, Group, Keymap, Shortcut, Target, accept, default_prefi
 use crate::hosts::{shown_for, toggle_shown};
 use crate::i18n::t;
 use crate::machines::validate_machine;
+use crate::open_rules::{OpenRules, parse_list};
 use crate::style::*;
 
 /// The terminal's look from the settings; what isn't set follows the theme.
@@ -88,6 +89,7 @@ pub enum SettingsEvent {
 pub enum Page {
     Server,
     General,
+    Files,
     Hosts,
     Themes,
     Terminal,
@@ -95,12 +97,13 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [Page::Server, Page::General, Page::Hosts, Page::Themes, Page::Terminal, Page::Shortcuts];
+    pub const ALL: [Page; 7] = [Page::Server, Page::General, Page::Files, Page::Hosts, Page::Themes, Page::Terminal, Page::Shortcuts];
 
     pub fn title(self) -> &'static str {
         match self {
             Page::Server => t("Server", "服务器"),
             Page::General => t("General", "通用"),
+            Page::Files => t("Files", "文件"),
             Page::Hosts => t("Remote Hosts", "远程主机"),
             Page::Themes => t("Themes", "主题"),
             Page::Terminal => t("Terminal", "终端"),
@@ -112,6 +115,7 @@ impl Page {
         match self {
             Page::Server => IconName::HardDrive,
             Page::General => IconName::Settings,
+            Page::Files => IconName::FolderTree,
             Page::Hosts => IconName::Globe,
             Page::Themes => IconName::Palette,
             Page::Terminal => IconName::SquareTerminal,
@@ -124,6 +128,7 @@ impl Page {
         match self {
             Page::Server => crate::theme::tile::SERVER,
             Page::General => crate::theme::tile::GENERAL,
+            Page::Files => crate::theme::tile::FILES,
             Page::Hosts => crate::theme::tile::HOSTS,
             Page::Themes => crate::theme::tile::THEMES,
             Page::Terminal => crate::theme::tile::TERMINAL,
@@ -135,7 +140,8 @@ impl Page {
     fn keywords(self) -> &'static str {
         match self {
             Page::Server => "server rex version api compatible tailscale process sessions clients config reload uptime running 服务器 服务端 版本 兼容 配置 重新加载 运行",
-            Page::General => "general language english chinese downloads folder app icon 通用 语言 英文 中文 下载 目录 图标",
+            Page::General => "general language english chinese app icon 通用 语言 英文 中文 图标",
+            Page::Files => "files file open click preview text code images extensions downloads folder 文件 打开 点击 预览 文本 代码 图片 扩展名 下载 目录",
             Page::Hosts => "remote hosts machines ssh address add remove rex hosts sidebar 远程 主机 机器 地址 添加 移除 侧栏",
             Page::Themes => "themes theme colors colours dark light appearance palette window opacity transparency transparent blur 主题 颜色 深色 浅色 外观 配色 窗口 透明 透明度 不透明度 模糊",
             Page::Terminal => "terminal option alt keyboard 键盘 font family size fallbacks emoji cjk 终端 字体 字号 备用",
@@ -163,6 +169,7 @@ fn en_title(p: Page) -> &'static str {
     match p {
         Page::Server => "Server",
         Page::General => "General",
+        Page::Files => "Files",
         Page::Hosts => "Remote Hosts",
         Page::Themes => "Themes",
         Page::Terminal => "Terminal",
@@ -259,6 +266,10 @@ pub struct SettingsView {
     window_opacity: Option<u8>,
     window_blur: bool,
     option_types: bool,
+    open_text: bool,
+    open_images: bool,
+    open_also: Entity<InputState>,
+    open_never: Entity<InputState>,
     icon: Entity<InputState>,
     config_dir: Option<std::path::PathBuf>,
     servers: Vec<ServerMachine>,
@@ -295,11 +306,14 @@ impl SettingsView {
         let size = input(f.size.map(|s| s.to_string()).unwrap_or_default(), t("theme size", "主题字号"), window, cx);
         let fallbacks = input(f.fallbacks.join(", "), "Noto Color Emoji, Symbols Nerd Font Mono", window, cx);
         let downloads = input(settings.download_dir.clone().unwrap_or_default(), "~/Downloads", window, cx);
+        let rules = &settings.open_files;
+        let open_also = input(rules.also.join(", "), t("e.g. dat, out", "例如 dat, out"), window, cx);
+        let open_never = input(rules.never.join(", "), t("e.g. log, csv", "例如 log, csv"), window, cx);
         let icon = input(settings.icon.clone().unwrap_or_default(), t("rexa's icon (PNG or SVG file)", "rexa 默认图标(PNG 或 SVG 文件)"), window, cx);
         let search = input(String::new(), t("Search Settings", "搜索设置"), window, cx);
         let mut subs = Vec::new();
         // Text fields apply on Enter or when the field is left.
-        for e in [&family, &size, &fallbacks, &downloads, &icon] {
+        for e in [&family, &size, &fallbacks, &downloads, &open_also, &open_never, &icon] {
             subs.push(cx.subscribe_in(e, window, |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     this.commit(cx);
@@ -348,6 +362,10 @@ impl SettingsView {
             window_opacity: settings.window_opacity,
             window_blur: settings.window_blur,
             option_types: settings.option_types,
+            open_text: rules.text,
+            open_images: rules.images,
+            open_also,
+            open_never,
             icon,
             config_dir: crate::config::config_dir(|k| std::env::var(k).ok()),
             servers,
@@ -486,6 +504,7 @@ impl SettingsView {
             window_opacity: self.window_opacity.filter(|&o| o < 100),
             window_blur: self.window_blur,
             option_types: self.option_types,
+            open_files: OpenRules { text: self.open_text, images: self.open_images, also: parse_list(&read(&self.open_also)), never: parse_list(&read(&self.open_never)) },
             icon: Some(self.icon.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()),
             shortcuts: self.shortcuts.clone(),
             ..self.base.clone()
@@ -562,7 +581,7 @@ impl SettingsView {
                 list = list.child(div().px_2().py_2().text_sm().text_color(rgb(p.muted)).child(t("No results", "没有结果")));
             }
         } else {
-            let groups: [&[Page]; 4] = [&[Page::Server], &[Page::General, Page::Hosts], &[Page::Themes], &[Page::Terminal, Page::Shortcuts]];
+            let groups: [&[Page]; 4] = [&[Page::Server], &[Page::General, Page::Files, Page::Hosts], &[Page::Themes], &[Page::Terminal, Page::Shortcuts]];
             for (i, g) in groups.iter().enumerate() {
                 if i > 0 {
                     list = list.child(div().h(px(14.)));
@@ -719,7 +738,6 @@ impl SettingsView {
             }));
             if self.language == l { b.primary() } else { b.ghost() }
         };
-        let downloads = self.downloads.clone();
         let icon = self.icon.clone();
         div()
             .flex()
@@ -738,19 +756,6 @@ impl SettingsView {
                     .child(lang("lang-en", "English", Language::En, cx))
                     .child(lang("lang-zh", "中文", Language::Zh, cx)),
             )))
-            .child(section(t("Files", "文件")))
-            .child(card().child(row(
-                t("Downloads", "下载位置"),
-                Some(t("Where downloaded files go.", "下载的文件放在这里。").into()),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(260.)).child(Input::new(&self.downloads)))
-                    .child(Button::new("downloads-browse").outline().size(ButtonSize::Sm).label(t("Choose…", "选择…")).on_click(cx.listener(
-                        move |this, _, window, cx| this.browse(downloads.clone(), true, window, cx),
-                    ))),
-            )))
             // On macOS the icon is the app bundle's.
             .when(cfg!(target_os = "linux"), |d| d.child(section(t("App", "程序"))).child(card().child(row(
                 t("App icon", "程序图标"),
@@ -764,6 +769,50 @@ impl SettingsView {
                         move |this, _, window, cx| this.browse(icon.clone(), false, window, cx),
                     ))),
             ))))
+    }
+
+    fn render_files(&self, cx: &mut Context<Self>) -> Div {
+        let downloads = self.downloads.clone();
+        let this = cx.weak_entity();
+        let switch = |id: &'static str, label: &'static str, on: bool, set: fn(&mut Self, bool)| {
+            let this = this.clone();
+            Switch::new(id).checked(on).accessibility_label(label).on_change(move |on: &bool, _, cx| {
+                let on = *on;
+                let _ = this.update(cx, |this, cx| {
+                    set(this, on);
+                    this.commit(cx);
+                });
+            })
+        };
+        let (text, images) = (t("Text and code", "文本和代码"), t("Images", "图片"));
+        div()
+            .flex()
+            .flex_col()
+            .child(section(t("Open with a click", "单击打开")).pt_0())
+            .child(
+                card()
+                    .child(row(text, Some(t("Source code, Markdown, logs, configuration files and the like.", "源代码、Markdown、日志、配置文件等。").into()), switch("open-text", text, self.open_text, |this, on| this.open_text = on)))
+                    .child(divider())
+                    .child(row(images, Some("PNG, JPEG, GIF, WebP, BMP, SVG".into()), switch("open-images", images, self.open_images, |this, on| this.open_images = on)))
+                    .child(divider())
+                    .child(row(t("Also open", "另外打开"), Some(t("Extensions, comma-separated.", "扩展名,用逗号分隔。").into()), div().w(px(280.)).child(Input::new(&self.open_also))))
+                    .child(divider())
+                    .child(row(t("Never open", "不要打开"), Some(t("Extensions, comma-separated; wins over the rest.", "扩展名,用逗号分隔;优先于其他设置。").into()), div().w(px(280.)).child(Input::new(&self.open_never)))),
+            )
+            .child(note(t("A click only selects any other file. A double click, or Open in its menu, opens it.", "单击其他文件只会选中。双击或在右键菜单里选“打开”即可打开。")))
+            .child(section(t("Downloads", "下载")))
+            .child(card().child(row(
+                t("Downloads", "下载位置"),
+                Some(t("Where downloaded files go.", "下载的文件放在这里。").into()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(260.)).child(Input::new(&self.downloads)))
+                    .child(Button::new("downloads-browse").outline().size(ButtonSize::Sm).label(t("Choose…", "选择…")).on_click(cx.listener(
+                        move |this, _, window, cx| this.browse(downloads.clone(), true, window, cx),
+                    ))),
+            )))
     }
 
     fn render_hosts(&self, cx: &mut Context<Self>) -> Div {
@@ -1326,6 +1375,7 @@ impl Render for SettingsView {
         let body = match self.page {
             Page::Server => self.render_server(cx),
             Page::General => self.render_general(cx),
+            Page::Files => self.render_files(cx),
             Page::Hosts => self.render_hosts(cx),
             Page::Themes => self.render_themes(cx),
             Page::Terminal => self.render_terminal(cx),
@@ -1425,6 +1475,7 @@ mod tests {
         assert_eq!(matching_pages("  THEME "), vec![Page::Themes]);
         assert!(matching_pages("dark")[..].contains(&Page::Themes));
         assert!(matching_pages("nothing-like-this").is_empty());
+        assert!(matching_pages("下载").contains(&Page::Files));
         // Every word must match.
         assert_eq!(matching_pages("server version"), vec![Page::Server]);
     }

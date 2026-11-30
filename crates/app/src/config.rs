@@ -50,6 +50,9 @@ pub struct Settings {
     pub shown_hosts: Vec<ShownHosts>,
     /// Where downloads go; None: ~/Downloads.
     pub download_dir: Option<String>,
+    /// Which files a click in the file panel opens.
+    #[serde(skip_serializing_if = "is_default_rules", deserialize_with = "lenient_rules")]
+    pub open_files: crate::open_rules::OpenRules,
     /// The theme's name; None: the default.
     pub theme: Option<String>,
     /// A PNG or SVG for the app icon; None: rexa's.
@@ -65,6 +68,15 @@ pub struct Settings {
     /// macOS: Option types å, ∂ and the like in a terminal, instead of being Alt.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub option_types: bool,
+}
+
+fn is_default_rules(r: &crate::open_rules::OpenRules) -> bool {
+    *r == Default::default()
+}
+
+/// Rules that can't be read are the default ones, so they don't make the whole file unreadable.
+fn lenient_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::open_rules::OpenRules, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// The opacities Settings offers, in percent.
@@ -316,6 +328,7 @@ mod tests {
             shown_hosts: vec![ShownHosts { server: "local".into(), hosts: vec!["studio".into()] }],
             download_dir: Some("/data/in".into()),
             shortcuts: ShortcutSettings { prefix: Some("ctrl-a".into()), bindings: [("zoom".to_string(), String::new())].into() },
+            open_files: crate::open_rules::OpenRules { text: true, images: true, also: vec!["pdf".into()], never: vec!["log".into()] },
             window_opacity: Some(90),
             window_blur: true,
             option_types: true,
@@ -324,6 +337,15 @@ mod tests {
         };
         save_settings(&d, &s, false).unwrap();
         assert_eq!(load_settings(&d), (s, None));
+    }
+
+    #[test]
+    fn bad_open_rules_keep_the_rest() {
+        let s: Settings = serde_json::from_str(r#"{"theme": "Nord", "open_files": {"text": "no"}}"#).unwrap();
+        assert_eq!((s.theme.as_deref(), s.open_files), (Some("Nord"), Default::default()));
+        let s: Settings = serde_json::from_str(r#"{"open_files": {"images": true}}"#).unwrap();
+        assert!(s.open_files.text && s.open_files.images);
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("open_files"));
     }
 
     #[test]

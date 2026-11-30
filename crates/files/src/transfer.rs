@@ -27,6 +27,14 @@ pub enum CopyError {
     Aborted,
     /// The target exists (and wasn't to be overwritten); the part file is kept.
     Exists,
+    /// The target folder is the folder being copied, or in it.
+    Inside,
+    /// Not moved: it holds links or special files a copy would leave out.
+    HasLinks(usize),
+    /// Copied but not removed: something changed while it was copied.
+    SourceChanged,
+    /// Copied, but the source couldn't be removed.
+    NotRemoved(FsError),
     Fs(FsError),
 }
 

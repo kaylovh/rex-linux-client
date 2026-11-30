@@ -33,10 +33,12 @@ use crate::keys::{Action, Keymap};
 use crate::machines::{ConnState, MachineSpec, Offer, StartChoice, after_reconnect, offer, start_choice, start_error_text, state_target, status_line};
 use crate::palette::{PaletteAction, PaletteContext, PaletteEntry, PaletteSession, Sub, palette_entries, session_name};
 use crate::file_panel::{FilePanel, PanelEvent};
+use crate::folder_picker::FolderPicker;
 use crate::dock::{Docks, Frame, Layout, Panel, Rect, Side};
 use crate::preview::{PreviewEvent, PreviewPanel};
 use crate::transfers::{Direction as XferDirection, NewTransfer, Queue, State as XferState, TransferId};
-use files::transfer::{CopyError, Flow, ItemKind, Progress as XferProgress, copy_file, copy_tree, plan_tree, unique_name};
+use files::relocate::{Target, check_not_inside, copy_modes, move_item, same_folder, target_names};
+use files::transfer::{CopyError, Flow, ItemKind, Progress as XferProgress, copy_file, copy_tree, plan_tree};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -231,6 +233,8 @@ enum Modal {
     ServerInfo { machine: String, rows: Option<Vec<(String, String)>>, message: Option<String> },
     /// Where an upload or a download goes.
     Transfer { req: TransferReq, folder: Entity<InputState>, target: Option<String> },
+    /// Where things are copied or moved to.
+    Relocate { req: TransferReq, picker: Entity<FolderPicker>, target: Option<String> },
     /// The search bar over one pane.
     Search { block: String, input: Entity<InputState>, _sub: Subscription },
     /// The session switcher under the session chip; `selected` indexes its rows.
@@ -262,8 +266,8 @@ fn run_transfer(
     resume: bool,
     progress: &Mutex<(u64, u64)>,
     stop: &AtomicU8,
+    same_fs: bool,
 ) -> Result<usize, String> {
-    let plan = plan_tree(src, &job.src_path).map_err(|e| crate::file_panel::fs_error_text(&e))?;
     let mut on = |p: XferProgress| {
         *progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (p.done, p.total);
         match stop.load(Ordering::SeqCst) {
@@ -272,6 +276,13 @@ fn run_transfer(
             _ => Flow::Abort,
         }
     };
+    if job.direction == XferDirection::Move {
+        return move_item(src, &job.src_path, dst, &job.dst_dir, &job.dst_name, same_fs, job.overwrite, &mut on).map(|_| 0).map_err(copy_error_text);
+    }
+    if job.direction == XferDirection::Copy && same_fs {
+        check_not_inside(src, &job.src_path, &job.dst_dir).map_err(copy_error_text)?;
+    }
+    let plan = plan_tree(src, &job.src_path).map_err(|e| crate::file_panel::fs_error_text(&e))?;
     if plan.items.is_empty() {
         return Err(t("Nothing to copy: not a file or a folder.", "没有可复制的内容:不是文件或文件夹。").into());
     }
@@ -280,11 +291,22 @@ fn run_transfer(
         Some(i) if plan.items.len() == 1 && i.kind == ItemKind::File => copy_file(src, &job.src_path, dst, &to, resume, job.overwrite, &mut on).map(|_| ()),
         _ => copy_tree(src, &job.src_path, dst, &job.dst_dir, &job.dst_name, &plan, job.overwrite, &mut on).map(|_| ()),
     };
-    result.map(|_| plan.skipped).map_err(|e| match e {
+    if result.is_ok() && job.direction == XferDirection::Copy {
+        copy_modes(src, &job.src_path, dst, &to);
+    }
+    result.map(|_| plan.skipped).map_err(copy_error_text)
+}
+
+fn copy_error_text(e: CopyError) -> String {
+    match e {
         CopyError::Canceled | CopyError::Aborted => t("Canceled", "已取消").to_string(),
         CopyError::Exists => t("Something with that name is already there.", "目标位置已有同名文件或文件夹。").to_string(),
+        CopyError::Inside => t("A folder can't go into itself.", "不能把文件夹放进它自己里面。").to_string(),
+        CopyError::HasLinks(n) => format!("{n} {}", t("links or special files can't go to another machine or disk; nothing was moved.", "个链接或特殊文件无法移到另一台机器或磁盘;没有移动任何内容。")),
+        CopyError::SourceChanged => t("Copied, but the original changed meanwhile, so it was kept.", "已复制,但原文件在此期间有变化,因此保留了原文件。").to_string(),
+        CopyError::NotRemoved(e) => format!("{}{}", t("Copied, but the original can't be removed: ", "已复制,但无法删除原文件:"), crate::file_panel::fs_error_text(&e)),
         CopyError::Fs(e) => crate::file_panel::fs_error_text(&e),
-    })
+    }
 }
 
 fn human(n: u64) -> String {
@@ -466,6 +488,7 @@ impl Workspace {
         files.update(cx, |f, cx| {
             f.set_show_hidden(files_state.show_hidden, cx);
             f.set_pinned(files_state.pinned.is_some(), cx);
+            f.set_open_rules(init.settings.open_files.clone());
         });
         cx.subscribe_in(&files, window, Self::on_files_event).detach();
         cx.subscribe_in(&palette, window, |this, _, ev: &CommandEvent, window, cx| {
@@ -2568,10 +2591,12 @@ impl Workspace {
                 }));
             }
             PanelEvent::Dropped { paths, dir } => self.open_upload(paths.clone(), dir.clone(), window, cx),
-            PanelEvent::Download { path } => {
+            PanelEvent::CopyTo { paths } => self.open_relocate(XferDirection::Copy, paths.clone(), window, cx),
+            PanelEvent::MoveTo { paths } => self.open_relocate(XferDirection::Move, paths.clone(), window, cx),
+            PanelEvent::Download { paths } => {
                 let panel = self.files.read(cx);
                 let (Some(machine), Some(fs)) = (panel.machine().map(str::to_string), panel.fs()) else { return };
-                let req = TransferReq { direction: XferDirection::Download, sources: vec![path.clone()], src_machine: machine, src_fs: fs };
+                let req = TransferReq { direction: XferDirection::Download, sources: paths.clone(), src_machine: machine, src_fs: fs };
                 let dir = config::download_dir(&self.settings, |k| std::env::var(k).ok()).unwrap_or_default();
                 self.open_transfer(req, dir, None, window, cx);
             }
@@ -2701,6 +2726,51 @@ impl Workspace {
         self.set_modal(Modal::Transfer { req, folder, target }, cx);
     }
 
+    fn open_relocate(&mut self, direction: XferDirection, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.files.read(cx);
+        let (Some(machine), Some(fs)) = (panel.machine().map(str::to_string), panel.fs()) else { return };
+        if paths.is_empty() {
+            return;
+        }
+        let targets = self.upload_targets(cx);
+        // Where they are, when that machine can be written.
+        let target = targets.iter().find(|(k, _)| *k == machine).or(targets.first()).map(|(k, _)| k.clone());
+        let dir = if target.as_deref() == Some(machine.as_str()) { files::parent(&paths[0]) } else { None };
+        let req = TransferReq { direction, sources: paths, src_machine: machine, src_fs: fs };
+        let picker = cx.new(|cx| FolderPicker::new(window, cx));
+        self.set_modal(Modal::Relocate { req, picker, target }, cx);
+        self.load_picker(dir, window, cx);
+    }
+
+    /// Lists the folders of the machine chosen in the dialog.
+    fn load_picker(&mut self, dir: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Modal::Relocate { picker, target: Some(key), .. } = &self.modal else { return };
+        let (picker, key) = (picker.clone(), key.clone());
+        match self.writable_fs(&key, cx) {
+            Some(Ok(fs)) => picker.update(cx, |p, cx| p.set_fs(fs, dir, cx)),
+            None => picker.update(cx, |p, cx| p.set_message(t("Files on that machine can't be written from here.", "无法从这里写入该机器上的文件。").into(), cx)),
+            Some(Err((address, argv))) => {
+                picker.update(cx, |p, cx| p.set_message(t("Connecting…", "正在连接…").into(), cx));
+                self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+                    let made = cx
+                        .background_spawn(async move { files::sftp::SftpFs::spawn(argv).map(|s| Arc::new(s) as Arc<dyn files::FileSystem>) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let made = made.map(|fs| this.sftp.entry(address).or_insert(fs).clone());
+                        // Another machine was chosen, or the dialog closed, while this connected.
+                        if !matches!(&this.modal, Modal::Relocate { picker: p, target: Some(k), .. } if *p == picker && *k == key) {
+                            return;
+                        }
+                        picker.update(cx, |p, cx| match made {
+                            Ok(fs) => p.set_fs(fs, dir, cx),
+                            Err(e) => p.set_message(crate::file_panel::fs_error_text(&e), cx),
+                        });
+                    });
+                }));
+            }
+        }
+    }
+
     /// Machines an upload can go to: ones whose files are writable from here.
     fn upload_targets(&self, cx: &App) -> Vec<(String, String)> {
         let local = self.local_host_id();
@@ -2739,8 +2809,17 @@ impl Workspace {
 
     /// The dialog's Start: resolve the target, look for names already there, ask, queue.
     fn start_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Modal::Transfer { req, folder, target } = std::mem::replace(&mut self.modal, Modal::None) else { return };
-        let mut dir = folder.read(cx).value().trim().to_string();
+        let (req, mut dir, target) = match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::Transfer { req, folder, target } => (req, folder.read(cx).value().trim().to_string(), target),
+            Modal::Relocate { req, picker, target } => {
+                self.focus_terminal(window, cx);
+                (req, picker.read(cx).value(cx), target)
+            }
+            other => {
+                self.modal = other;
+                return;
+            }
+        };
         cx.notify();
         if req.direction == XferDirection::Download
             && let Some(rest) = dir.strip_prefix('~')
@@ -2755,7 +2834,7 @@ impl Workspace {
         }
         // (machine, ready file system or the ssh connection to make)
         let (dst_machine, dst) = match req.direction {
-            XferDirection::Upload => {
+            XferDirection::Upload | XferDirection::Copy | XferDirection::Move => {
                 let Some(key) = target else { return };
                 match self.writable_fs(&key, cx) {
                     Some(r) => (key, r),
@@ -2795,48 +2874,58 @@ impl Workspace {
                 }
             };
             let check_fs = dst_fs.clone();
-            // (source, name, exists, part left, a free name)
+            let same_fs = Arc::ptr_eq(&src_fs, &dst_fs);
+            let direction = req.direction;
+            // (what, a part left by an earlier copy, copied next to itself)
             let found = cx
                 .background_spawn(async move {
                     // A download folder that isn't there yet is made.
                     if download && check_fs.stat(&d2).is_err() {
                         let _ = std::fs::create_dir_all(&d2);
                     }
-                    sources
+                    let here = |s: &str| same_fs && same_folder(&*check_fs, s, &d2);
+                    // Moving something to where it is: nothing to do.
+                    let sources: Vec<String> = sources.into_iter().filter(|s| direction != XferDirection::Move || !here(s)).collect();
+                    let there = |n: &str| check_fs.stat(&files::join(&d2, n)).is_ok();
+                    target_names(&sources, there)
                         .into_iter()
-                        .map(|s| {
-                            let name = s.trim_end_matches('/').rsplit('/').next().unwrap_or(&s).to_string();
-                            let at = |n: &str| files::join(&d2, n);
-                            let exists = check_fs.stat(&at(&name)).is_ok();
-                            let part = check_fs.stat(&files::transfer::part_path(&at(&name))).is_ok();
-                            let free = if exists { unique_name(|n| check_fs.stat(&at(n)).is_ok(), &name) } else { name.clone() };
-                            (s, name, exists, part, free)
+                        .map(|x| {
+                            let part = direction != XferDirection::Move && there(&files::transfer::part_path(&x.name));
+                            let beside = direction == XferDirection::Copy && here(&x.src);
+                            (x, part, beside)
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<(Target, bool, bool)>>()
                 })
                 .await;
-            let conflicts = found.iter().filter(|f| f.2).count();
-            let parts = found.iter().filter(|f| f.3 && !f.2).count();
+            if found.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    this.banner = Some(t("Already in that folder: nothing to move.", "已经在那个文件夹里,无需移动。").into());
+                    cx.notify();
+                });
+                return;
+            }
+            let asked: Vec<String> = found.iter().filter(|(x, _, beside)| x.exists && !beside).map(|(x, ..)| x.name.clone()).collect();
+            let parts = found.iter().filter(|(x, part, _)| *part && !x.exists).count();
             let mut policy = OnConflict::Skip;
-            if conflicts > 0 {
+            if !asked.is_empty() {
+                // Between machines that may be one under two names, replacing a file with
+                // itself and then removing it would lose it.
+                let may_overwrite = direction != XferDirection::Move || same_fs;
                 let Ok(answer) = this.update_in(cx, |_, window, cx| {
-                    let names = found.iter().filter(|f| f.2).map(|f| f.1.clone()).collect::<Vec<_>>();
-                    window.prompt(
-                        PromptLevel::Critical,
-                        t("Already there at the target:", "目标位置已有同名项:"),
-                        Some(&crate::preview::unsaved_summary(&names)),
-                        &[
-                            PromptButton::Ok(t("Overwrite", "覆盖").into()),
-                            PromptButton::Other(t("Keep both", "保留两者").into()),
-                            PromptButton::Other(t("Skip them", "跳过这些").into()),
-                            PromptButton::Cancel(t("Cancel", "取消").into()),
-                        ],
-                        cx,
-                    )
+                    let mut buttons = Vec::new();
+                    if may_overwrite {
+                        buttons.push(PromptButton::Ok(t("Overwrite", "覆盖").into()));
+                        buttons.push(PromptButton::Other(t("Keep both", "保留两者").into()));
+                    } else {
+                        buttons.push(PromptButton::Ok(t("Keep both", "保留两者").into()));
+                    }
+                    buttons.push(PromptButton::Other(t("Skip them", "跳过这些").into()));
+                    buttons.push(PromptButton::Cancel(t("Cancel", "取消").into()));
+                    window.prompt(PromptLevel::Critical, t("Already there at the target:", "目标位置已有同名项:"), Some(&crate::preview::unsaved_summary(&asked)), &buttons, cx)
                 }) else {
                     return;
                 };
-                policy = match answer.await {
+                policy = match answer.await.map(|n| if may_overwrite { n } else { n + 1 }) {
                     Ok(0) => OnConflict::Overwrite,
                     Ok(1) => OnConflict::KeepBoth,
                     Ok(2) => OnConflict::Skip,
@@ -2859,7 +2948,8 @@ impl Workspace {
                 resume = answer.await == Ok(0);
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                for (src, name, exists, part, free) in found {
+                for (Target { src, name, exists, free }, part, beside) in found {
+                    let policy = if beside { OnConflict::KeepBoth } else { policy };
                     if exists && policy == OnConflict::Skip {
                         continue;
                     }
@@ -2895,8 +2985,9 @@ impl Workspace {
             let stop = Arc::new(AtomicU8::new(RUN_GO));
             self.transfer_runs.insert(id, (progress.clone(), stop.clone()));
             let (job, resume) = (job.job.clone(), job.resume);
+            let same_fs = Arc::ptr_eq(&src, &dst);
             self.tasks.push(cx.spawn_in(window, async move |this, cx| {
-                let result = cx.background_spawn(async move { run_transfer(&*src, &*dst, &job, resume, &progress, &stop) }).await;
+                let result = cx.background_spawn(async move { run_transfer(&*src, &*dst, &job, resume, &progress, &stop, same_fs) }).await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     // The last progress, even when the run was quicker than the ticker.
                     if let Some((p, _)) = this.transfer_runs.remove(&id) {
@@ -2946,14 +3037,15 @@ impl Workspace {
         }
     }
 
-    /// A finished upload shows in the file panel when it shows that folder.
+    /// What arrived, or was moved away, shows in the file panel.
     fn after_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
         let Some(t) = self.transfers.get(id) else { return };
-        if t.state != XferState::Done {
+        let moved = t.job.direction == XferDirection::Move;
+        if t.state != XferState::Done && !moved {
             return;
         }
         let panel = self.files.read(cx);
-        if panel.machine() == Some(t.job.dst_machine.as_str()) {
+        if panel.machine() == Some(t.job.dst_machine.as_str()) || (moved && panel.machine() == Some(t.job.src_machine.as_str())) {
             self.files.update(cx, |f, cx| f.refresh(cx));
         }
     }
@@ -2984,13 +3076,20 @@ impl Workspace {
             let t_ = t;
             let t = x;
             let id = t.id;
-            let arrow = if t.job.direction == XferDirection::Upload { "↑" } else { "↓" };
+            let arrow = match t.job.direction {
+                XferDirection::Upload => "↑",
+                XferDirection::Download => "↓",
+                XferDirection::Copy => "+",
+                XferDirection::Move => "→",
+            };
             let from = format!("{}:{}", self.machine_name(&t.job.src_machine), t.job.src_path);
             let to = format!("{}:{}", self.machine_name(&t.job.dst_machine), files::join(&t.job.dst_dir, &t.job.dst_name));
             let pct = (t.total > 0).then(|| t.done as f32 * 100.0 / t.total as f32);
             let status = match &t.state {
                 XferState::Queued => t_("Waiting", "等待中").to_string(),
                 XferState::Running => format!("{} / {} · {}/s", human(t.done), human(t.total), human(t.speed as u64)),
+                // A rename copies nothing.
+                XferState::Done if t.job.direction == XferDirection::Move && t.total == 0 => t_("Done", "完成").to_string(),
                 XferState::Done => match &t.note {
                     Some(n) => format!("{} · {} · {n}", t_("Done", "完成"), human(t.total)),
                     None => format!("{} · {}", t_("Done", "完成"), human(t.total)),
@@ -3168,6 +3267,8 @@ impl Workspace {
             }
         }
         self.settings = s;
+        let rules = self.settings.open_files.clone();
+        self.files.update(cx, |f, _| f.set_open_rules(rules));
         self.keymap = Keymap::from_settings(&self.settings.shortcuts).0;
         if theme_changed {
             let (all, _) = crate::theme::load_all(self.config.as_deref());
@@ -3449,7 +3550,17 @@ impl Workspace {
                     body = body.child(row);
                 }
                 let label = if upload { t("Folder there", "目标目录") } else { t("Save to", "保存到") };
-                let mut folder_row = div().flex().items_center().gap_1().child(div().w(px(90.)).child(label)).child(div().flex_1().child(Input::new(folder)));
+                let mut folder_row = div().flex().items_center().gap_1().child(div().w(px(90.)).child(label)).child(
+                    // Enter starts it, rather than only closing the dialog.
+                    div()
+                        .flex_1()
+                        .on_action(cx.listener(|this, _: &gpui_kit::base::actions::Confirm, window, cx| {
+                            if !matches!(&this.modal, Modal::Transfer { req, target: None, .. } if req.direction == XferDirection::Upload) {
+                                this.start_transfer(window, cx);
+                            }
+                        }))
+                        .child(Input::new(folder)),
+                );
                 if !upload {
                     folder_row = folder_row.child(Button::new("xfer-browse").outline().size(ButtonSize::Xs).label(t("Browse…", "浏览…")).on_click(cx.listener(|this, _, window, cx| {
                         let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
@@ -3492,6 +3603,75 @@ impl Workspace {
                             if !open {
                                 let _ = this.update(cx, |this, cx| {
                                     if matches!(this.modal, Modal::Transfer { .. }) {
+                                        this.modal = Modal::None;
+                                        this.focus_terminal(window, cx);
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .footer(footer)
+                        .child(body)
+                        .into_any_element(),
+                )
+            }
+            Modal::Relocate { req, picker, target } => {
+                let moving = req.direction == XferDirection::Move;
+                let names: Vec<String> = req.sources.iter().map(|s| files::relocate::base_name(s).to_string()).collect();
+                let muted = rgb(crate::theme::ui().muted);
+                let mut machines = div().flex().flex_wrap().gap_1().items_center().child(div().w(px(90.)).child(t("To machine", "目标机器")));
+                for (key, name) in self.upload_targets(cx) {
+                    let k = key.clone();
+                    let b = Button::new(SharedString::from(format!("move-target-{key}"))).size(ButtonSize::Xs).label(name).on_click(cx.listener(move |this, _, window, cx| {
+                        let mut dir = None;
+                        if let Modal::Relocate { target, req, .. } = &mut this.modal {
+                            if target.as_deref() == Some(k.as_str()) {
+                                return;
+                            }
+                            *target = Some(k.clone());
+                            if req.src_machine == k {
+                                dir = files::parent(&req.sources[0]);
+                            }
+                        }
+                        this.load_picker(dir, window, cx);
+                        cx.notify();
+                    }));
+                    machines = machines.child(if target.as_deref() == Some(key.as_str()) { b.primary() } else { b.outline() });
+                }
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .min_w(px(520.))
+                    .text_sm()
+                    .child(div().text_color(muted).child(format!("{} {}: {}", names.len(), t("item(s)", "项"), crate::preview::unsaved_summary(&names))))
+                    .child(machines)
+                    .child(picker.clone());
+                let title = if moving { t("Move to", "移动到") } else { t("Copy to", "复制到") };
+                let footer = div()
+                    .flex()
+                    .gap_2()
+                    .child(Button::new("move-cancel").outline().label(t("Cancel", "取消")).on_click(cx.listener(|this, _, window, cx| {
+                        this.modal = Modal::None;
+                        this.focus_terminal(window, cx);
+                        cx.notify();
+                    })))
+                    .child(
+                        Button::new("move-start")
+                            .primary()
+                            .label(if moving { t("Move here", "移动到这里") } else { t("Copy here", "复制到这里") })
+                            .disabled(target.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| this.start_transfer(window, cx))),
+                    );
+                Some(
+                    Dialog::new("relocate")
+                        .open(true)
+                        .title(title)
+                        .w(px(620.))
+                        .on_open_change(move |open, window, cx| {
+                            if !open {
+                                let _ = this.update(cx, |this, cx| {
+                                    if matches!(this.modal, Modal::Relocate { .. }) {
                                         this.modal = Modal::None;
                                         this.focus_terminal(window, cx);
                                         cx.notify();

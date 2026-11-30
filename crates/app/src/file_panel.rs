@@ -1,21 +1,23 @@
 //! The file panel: a tree of one machine's files beside the terminals, following the focused
-//! terminal unless pinned, with new / rename / delete / copy path / cd here.
+//! terminal unless pinned, with several things selected at once and a right-click menu of what can be done with them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use files::{FileEntry, FileSystem, FsError, Kind, Listing, join, parent};
-use gpui_cn::{Button, ButtonSize, Input};
+use files::relocate::top_paths;
+use gpui_cn::{Button, ButtonSize, ContextMenu, Input, MenuEntry, MenuItem, MenuState};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::{
-    App, AppContext as _, ExternalPaths, Focusable as _, ClipboardItem, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, PromptButton,
+    App, AppContext as _, ClickEvent, ExternalPaths, MouseButton, Focusable as _, ClipboardItem, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, PromptButton,
     PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb, uniform_list,
 };
 
 use crate::i18n::t;
+use crate::open_rules::OpenRules;
 
 /// One visible line of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,11 +73,72 @@ pub enum PanelEvent {
     Upload { dir: String },
     /// Files dropped on the panel, to upload into this folder.
     Dropped { paths: Vec<std::path::PathBuf>, dir: String },
-    /// Download this file or folder.
-    Download { path: String },
+    /// Download these files and folders.
+    Download { paths: Vec<String> },
+    /// Copy or move these to a folder to be chosen.
+    CopyTo { paths: Vec<String> },
+    MoveTo { paths: Vec<String> },
     CdHere { path: String },
     PickMachine(String),
     Follow,
+}
+
+/// What is selected in the tree: one thing after a click, more with the modifier (Ctrl, ⌘ on
+/// macOS) or Shift held.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    paths: HashSet<String>,
+    /// Where a Shift range starts.
+    anchor: Option<String>,
+    /// The one clicked last: new things go next to it.
+    lead: Option<String>,
+}
+
+impl Selection {
+    pub fn contains(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Selection::default();
+    }
+
+    pub fn only(&mut self, path: &str) {
+        self.paths = [path.to_string()].into();
+        self.anchor = Some(path.to_string());
+        self.lead = Some(path.to_string());
+    }
+
+    /// In or out, the rest kept.
+    pub fn toggle(&mut self, path: &str) {
+        if self.paths.remove(path) {
+            self.lead = None;
+        } else {
+            self.paths.insert(path.to_string());
+            self.lead = Some(path.to_string());
+        }
+        self.anchor = Some(path.to_string());
+    }
+
+    /// Everything from the anchor to `path` (`add`: and what is selected already).
+    pub fn extend(&mut self, rows: &[Row], path: &str, add: bool) {
+        let at = |p: &str| rows.iter().position(|r| r.path == p);
+        let Some(to) = at(path) else { return };
+        let Some(from) = self.anchor.as_deref().and_then(at) else {
+            self.only(path);
+            return;
+        };
+        if !add {
+            self.paths.clear();
+        }
+        self.paths.extend(rows[from.min(to)..=from.max(to)].iter().map(|r| r.path.clone()));
+        self.lead = Some(path.to_string());
+    }
+
+    /// The selected things that show, in order; what is in a folder folded since doesn't count.
+    pub fn shown(&self, rows: &[Row]) -> Vec<Row> {
+        rows.iter().filter(|r| self.paths.contains(&r.path)).cloned().collect()
+    }
 }
 
 #[derive(Clone)]
@@ -97,7 +160,12 @@ pub struct FilePanel {
     children: HashMap<String, Vec<FileEntry>>,
     capped: HashSet<String>,
     expanded: HashSet<String>,
-    selected: Option<String>,
+    selected: Selection,
+    /// Which files a click opens.
+    open_rules: OpenRules,
+    menu: Entity<MenuState>,
+    /// The row the menu is for; None: the folder shown.
+    menu_row: Option<String>,
     show_hidden: bool,
     pinned: bool,
     message: Option<String>,
@@ -156,7 +224,10 @@ impl FilePanel {
             children: HashMap::new(),
             capped: HashSet::new(),
             expanded: HashSet::new(),
-            selected: None,
+            selected: Selection::default(),
+            open_rules: OpenRules::default(),
+            menu: cx.new(MenuState::new),
+            menu_row: None,
             show_hidden: false,
             pinned: false,
             message: None,
@@ -196,6 +267,9 @@ impl FilePanel {
         self.show_hidden = on;
         cx.notify();
     }
+    pub fn set_open_rules(&mut self, rules: OpenRules) {
+        self.open_rules = rules;
+    }
     pub fn set_machines(&mut self, machines: Vec<(String, String)>, cx: &mut Context<Self>) {
         self.machines = machines;
         cx.notify();
@@ -227,7 +301,7 @@ impl FilePanel {
             self.children.clear();
             self.capped.clear();
             self.expanded.clear();
-            self.selected = None;
+            self.selected.clear();
             self.root = None;
         }
         self.machine = Some(machine);
@@ -275,7 +349,7 @@ impl FilePanel {
                         this.store(listing);
                         if this.root.as_deref() != Some(root.as_str()) {
                             this.expanded.clear();
-                            this.selected = None;
+                            this.selected.clear();
                         }
                         this.root = Some(root);
                         this.message = None;
@@ -350,20 +424,131 @@ impl FilePanel {
         cx.notify();
     }
 
-    fn click(&mut self, row: &Row, cx: &mut Context<Self>) {
-        self.selected = Some(row.path.clone());
+    /// A click selects; one without modifiers also unfolds a folder, and opens a file of a kind
+    /// the settings say. A double click opens any file.
+    fn click(&mut self, row: &Row, ev: &ClickEvent, cx: &mut Context<Self>) {
+        let mods = ev.modifiers();
+        let add = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
+        cx.notify();
+        if mods.shift {
+            let rows = self.rows();
+            self.selected.extend(&rows, &row.path, add);
+            return;
+        }
+        if add {
+            self.selected.toggle(&row.path);
+            return;
+        }
+        self.selected.only(&row.path);
         if row.dir {
             self.toggle(row.path.clone(), cx);
-        } else {
+            return;
+        }
+        let rule = self.open_rules.opens(&row.name);
+        if (rule && ev.click_count() == 1) || (!rule && ev.click_count() == 2) {
             cx.emit(PanelEvent::OpenFile { path: row.path.clone() });
         }
+    }
+
+    /// The selected things, without those inside another selected one.
+    fn chosen(&self) -> Vec<String> {
+        let paths: Vec<String> = self.selected.shown(&self.rows()).into_iter().map(|r| r.path).collect();
+        top_paths(&paths)
+    }
+
+    /// The menu of the row it was opened on (of all that is selected, when that row is).
+    fn menu_items(&mut self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+        let row = self.menu_row.take();
+        if self.fs.is_none() || self.root.is_none() || self.unavailable.is_some() {
+            return Vec::new();
+        }
+        let this = cx.weak_entity();
+        let item = |key: &'static str, label: &'static str, icon: IconName, f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let this = this.clone();
+            MenuItem::new(key, label).icon(icon).on_select(move |window, cx| {
+                let _ = this.update(cx, |this, cx| f(this, window, cx));
+            })
+        };
+        let writable = self.read_only.is_none();
+        let Some(path) = row else {
+            self.selected.clear();
+            cx.notify();
+            return vec![
+                item("new-file", t("New file", "新建文件"), IconName::FilePlus, |this, window, cx| this.start_prompt(Prompt::NewFile, window, cx)).disabled(!writable).into(),
+                item("new-dir", t("New folder", "新建文件夹"), IconName::FolderPlus, |this, window, cx| this.start_prompt(Prompt::NewDir, window, cx)).disabled(!writable).into(),
+                item("upload", t("Upload here", "上传到这里"), IconName::Upload, |this, _, cx| this.upload(cx)).disabled(!writable).into(),
+                MenuEntry::Separator,
+                item("refresh", t("Refresh", "刷新"), IconName::RefreshCw, |this, _, cx| this.refresh(cx)).into(),
+            ];
+        };
+        if !self.selected.contains(&path) {
+            self.selected.only(&path);
+        }
         cx.notify();
+        let shown = self.selected.shown(&self.rows());
+        let one = shown.len() == 1;
+        let mut items: Vec<MenuEntry> = Vec::new();
+        if one && !shown[0].dir {
+            items.push(item("open", t("Open", "打开"), IconName::FileText, Self::open_selected).into());
+        }
+        if one && shown[0].dir && writable {
+            items.push(item("new-file", t("New file in it", "在其中新建文件"), IconName::FilePlus, |this, window, cx| this.start_prompt(Prompt::NewFile, window, cx)).into());
+            items.push(item("new-dir", t("New folder in it", "在其中新建文件夹"), IconName::FolderPlus, |this, window, cx| this.start_prompt(Prompt::NewDir, window, cx)).into());
+            items.push(MenuEntry::Separator);
+        }
+        items.push(item("download", t("Download", "下载"), IconName::Download, |this, _, cx| this.download(cx)).into());
+        items.push(MenuEntry::Separator);
+        items.push(item("rename", t("Rename", "重命名"), IconName::Pencil, Self::rename).disabled(!writable || !one).into());
+        items.push(item("copy-to", t("Copy to…", "复制到…"), IconName::Copy, |this, _, cx| cx.emit(PanelEvent::CopyTo { paths: this.chosen() })).into());
+        items.push(item("move-to", t("Move to…", "移动到…"), IconName::FolderInput, |this, _, cx| cx.emit(PanelEvent::MoveTo { paths: this.chosen() })).disabled(!writable).into());
+        items.push(item("copy-path", t("Copy path", "复制路径"), IconName::ClipboardCopy, |this, _, cx| this.copy_path(cx)).into());
+        items.push(MenuEntry::Separator);
+        items.push(item("delete", t("Delete", "删除"), IconName::Trash, Self::delete).destructive().disabled(!writable).into());
+        items
+    }
+
+    fn open_selected(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let [row] = &self.selected.shown(&self.rows())[..]
+            && !row.dir
+        {
+            cx.emit(PanelEvent::OpenFile { path: row.path.clone() });
+        }
+    }
+
+    fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let [row] = &self.selected.shown(&self.rows())[..] {
+            self.start_prompt(Prompt::Rename(row.path.clone()), window, cx);
+        }
+    }
+
+    fn download(&mut self, cx: &mut Context<Self>) {
+        let paths = self.chosen();
+        if !paths.is_empty() {
+            cx.emit(PanelEvent::Download { paths });
+        }
+    }
+
+    fn upload(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = self.target_dir() {
+            cx.emit(PanelEvent::Upload { dir });
+        }
+    }
+
+    /// The selected paths, one a line; the folder shown when nothing is.
+    fn copy_path(&mut self, cx: &mut Context<Self>) {
+        let mut paths: Vec<String> = self.selected.shown(&self.rows()).into_iter().map(|r| r.path).collect();
+        if paths.is_empty() {
+            paths.extend(self.root.clone());
+        }
+        if !paths.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
+        }
     }
 
     /// The folder new things go in: the selected folder, the selected file's folder, or the top.
     fn target_dir(&self) -> Option<String> {
         // Nothing selected: the folder shown.
-        let row = self.selected.as_ref().and_then(|sel| self.rows().into_iter().find(|r| &r.path == sel));
+        let row = self.selected.lead.as_ref().and_then(|sel| self.rows().into_iter().find(|r| &r.path == sel));
         match row {
             Some(r) if r.dir => Some(r.path),
             Some(r) => parent(&r.path),
@@ -465,22 +650,25 @@ impl FilePanel {
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(path), Some(fs)) = (self.selected.clone(), self.fs.clone()) else { return };
-        // From the listing, not the rows: the folder may be hidden or collapsed now.
-        let is_dir = lookup(&self.children, &path).is_none_or(|e| e.kind == Kind::Dir);
-        let detail = if is_dir {
-            let count = self.children.get(&path).map(|c| format!(" ({} {})", c.len(), t("items", "项")));
-            format!(
-                "{path}\n{}{}",
-                t("The folder and everything in it will be deleted.", "文件夹及其中的所有内容都会被删除。"),
-                count.unwrap_or_default()
-            )
-        } else {
-            path.clone()
+        let (paths, Some(fs)) = (self.chosen(), self.fs.clone()) else { return };
+        if paths.is_empty() {
+            return;
+        }
+        let folders = paths.iter().filter(|p| lookup(&self.children, p).is_none_or(|e| e.kind == Kind::Dir)).count();
+        let mut detail = match &paths[..] {
+            [one] => one.clone(),
+            many => crate::preview::unsaved_summary(&many.iter().map(|p| files::relocate::base_name(p).to_string()).collect::<Vec<_>>()),
         };
+        if folders == 1 && paths.len() == 1 {
+            let count = self.children.get(&paths[0]).map(|c| format!(" ({} {})", c.len(), t("items", "项")));
+            detail = format!("{detail}\n{}{}", t("The folder and everything in it will be deleted.", "文件夹及其中的所有内容都会被删除。"), count.unwrap_or_default());
+        } else if folders > 0 {
+            detail = format!("{detail}\n{}", t("Folders are deleted with everything in them.", "文件夹会连同其中的所有内容一起删除。"));
+        }
+        let title = if paths.len() == 1 { t("Delete?", "删除?").to_string() } else { format!("{} {} {}", t("Delete", "删除"), paths.len(), t("items?", "项?")) };
         let answer = window.prompt(
-            PromptLevel::Warning,
-            t("Delete?", "删除?"),
+            if folders > 0 || paths.len() > 1 { PromptLevel::Critical } else { PromptLevel::Warning },
+            &title,
             Some(&detail),
             &[PromptButton::Ok(t("Delete", "删除").into()), PromptButton::Cancel(t("Cancel", "取消").into())],
             cx,
@@ -489,12 +677,25 @@ impl FilePanel {
             if answer.await != Ok(0) {
                 return;
             }
+            let done = paths.clone();
+            // Each is tried, whatever happens to the others.
+            let failed: Vec<(String, FsError)> = cx
+                .background_spawn(async move { paths.into_iter().filter_map(|p| fs.remove(&p).err().map(|e| (p, e))).collect() })
+                .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(dir) = parent(&path) else { return };
-                let p = path.clone();
-                this.selected = None;
-                this.expanded.remove(&path);
-                this.run(dir, Box::new(move || fs.remove(&p)), cx);
+                for p in &done {
+                    if !failed.iter().any(|(f, _)| f == p) {
+                        this.selected.paths.remove(p);
+                        this.expanded.retain(|e| !files::relocate::within(e, p));
+                    }
+                }
+                this.message = failed.first().map(|(p, e)| {
+                    let more = if failed.len() > 1 { format!(" (+{})", failed.len() - 1) } else { String::new() };
+                    format!("{}{more}: {}", files::relocate::base_name(p), fs_error_text(e))
+                });
+                // Another machine's files may show by now: they are only read again.
+                this.refresh(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -502,7 +703,8 @@ impl FilePanel {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let writable = self.read_only.is_none() && self.fs.is_some();
-        let has_sel = self.selected.is_some();
+        let shown = self.selected.shown(&self.rows());
+        let (has_sel, one_sel) = (!shown.is_empty(), shown.len() == 1);
         let why = self.read_only.clone().map(|_| t("Read-only here", "这里只读").to_string());
         let tool = |id: &'static str, icon: IconName, tip: &'static str, enabled: bool| {
             Button::new(id).ghost().size(ButtonSize::Xs).icon(icon).tooltip(tip).disabled(!enabled)
@@ -532,27 +734,11 @@ impl FilePanel {
                 tool("files-new-dir", IconName::FolderPlus, why.clone().map_or(t("New folder", "新建文件夹"), |_| t("Read-only here", "这里只读")), writable)
                     .on_click(cx.listener(|this, _, window, cx| this.start_prompt(Prompt::NewDir, window, cx))),
             )
-            .child(tool("files-rename", IconName::Pencil, t("Rename", "改名"), writable && has_sel).on_click(cx.listener(|this, _, window, cx| {
-                if let Some(p) = this.selected.clone() {
-                    this.start_prompt(Prompt::Rename(p), window, cx);
-                }
-            })))
+            .child(tool("files-rename", IconName::Pencil, t("Rename", "改名"), writable && one_sel).on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))))
             .child(tool("files-delete", IconName::Trash, t("Delete", "删除"), writable && has_sel).on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))))
-            .child(tool("files-copy", IconName::Copy, t("Copy path", "复制路径"), has_sel || self.root.is_some()).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(p) = this.selected.clone().or_else(|| this.root.clone()) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(p));
-                }
-            })))
-            .child(tool("files-upload", IconName::Upload, t("Upload here", "上传到这里"), writable).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(d) = this.target_dir() {
-                    cx.emit(PanelEvent::Upload { dir: d });
-                }
-            })))
-            .child(tool("files-download", IconName::Download, t("Download", "下载"), has_sel).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(p) = this.selected.clone() {
-                    cx.emit(PanelEvent::Download { path: p });
-                }
-            })))
+            .child(tool("files-copy", IconName::Copy, t("Copy path", "复制路径"), has_sel || self.root.is_some()).on_click(cx.listener(|this, _, _, cx| this.copy_path(cx))))
+            .child(tool("files-upload", IconName::Upload, t("Upload here", "上传到这里"), writable).on_click(cx.listener(|this, _, _, cx| this.upload(cx))))
+            .child(tool("files-download", IconName::Download, t("Download", "下载"), has_sel).on_click(cx.listener(|this, _, _, cx| this.download(cx))))
             .child(tool("files-cd", IconName::SquareTerminal, t("cd the terminal here", "让终端 cd 到这里"), self.root.is_some()).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(d) = this.target_dir() {
                     cx.emit(PanelEvent::CdHere { path: d });
@@ -569,8 +755,7 @@ impl Render for FilePanel {
             self.path_input.update(cx, |i, cx| i.set_value(root, window, cx));
         }
         let rows = self.rows();
-        let selected = self.selected.clone();
-        let header = div()
+                let header = div()
             .flex()
             .items_center()
             .gap_1()
@@ -678,8 +863,15 @@ impl Render for FilePanel {
             panel = panel.child(div().text_color(rgb(crate::theme::ui().muted)).child(format!("{} {ROW_CAP}", t("Showing the first", "只显示前"))));
         }
         let count = rows.len();
+        let this = cx.weak_entity();
         panel.child(
-            uniform_list(
+            ContextMenu::new("file-menu", &self.menu)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items(move |_, cx| this.update(cx, |this, cx| this.menu_items(cx)).unwrap_or_default())
+                .child(uniform_list(
                 "file-rows",
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
@@ -687,34 +879,37 @@ impl Render for FilePanel {
                     range
                         .filter_map(|i| rows.get(i).cloned())
                         .map(|row| {
-                            let sel = this.selected.as_deref() == Some(row.path.as_str());
+                            let sel = this.selected.contains(&row.path);
                             let icon = if row.dir {
                                 if row.expanded { "▾ " } else { "▸ " }
                             } else {
                                 "  "
                             };
-                            let r2 = row.clone();
+                            let (r2, menu_path) = (row.clone(), row.path.clone());
                             div()
                                 .id(SharedString::from(format!("row-{}", row.path)))
                                 .pl(px(6. + 12. * row.depth as f32))
                                 .pr_1()
+                                .w_full()
                                 .h(px(22.))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
                                 .when(sel, |d| d.bg(rgb(crate::theme::ui().selected)))
-                                .hover(|s| s.bg(rgb(crate::theme::ui().hover)))
+                                .when(!sel, |d| d.hover(|s| s.bg(rgb(crate::theme::ui().hover))))
                                 .child(div().text_color(rgb(crate::theme::ui().muted)).child(icon))
                                 .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(row.name.clone()))
-                                .on_click(cx.listener(move |this, _, _, cx| this.click(&r2, cx)))
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(&r2, ev, cx)))
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, _| this.menu_row = Some(menu_path.clone())))
                         })
                         .collect::<Vec<_>>()
                 }),
             )
+            .w_full()
             .flex_1()
-            .min_h_0(),
+            .min_h_0())
+                .when(count == 0 && self.root.is_some(), |d| d.child(div().text_color(rgb(crate::theme::ui().muted)).child(t("Empty folder", "空文件夹")))),
         )
-        .when(selected.is_none() && count == 0 && self.root.is_some(), |d| d.child(div().text_color(rgb(crate::theme::ui().muted)).child(t("Empty folder", "空文件夹"))))
     }
 }
 
@@ -743,6 +938,35 @@ mod tests {
         assert_eq!(lookup(&children, "/r/a").map(|e| e.kind), Some(Kind::File));
         assert_eq!(lookup(&children, "/r/zzz"), None);
         assert_eq!(children.get("/r/.config").map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn selecting_several() {
+        let rows: Vec<Row> = ["/r/a", "/r/a/x", "/r/b", "/r/c", "/r/d"].iter().map(|p| Row { path: p.to_string(), name: p[3..].into(), depth: 0, dir: false, expanded: false }).collect();
+        let shown = |s: &Selection, rows: &[Row]| s.shown(rows).into_iter().map(|r| r.path).collect::<Vec<_>>();
+        let mut s = Selection::default();
+        s.only("/r/c");
+        s.toggle("/r/a");
+        assert_eq!(shown(&s, &rows), ["/r/a", "/r/c"]);
+        // A range from the last one clicked, either way; a plain one replaces the rest.
+        s.extend(&rows, "/r/b", true);
+        assert_eq!(shown(&s, &rows), ["/r/a", "/r/a/x", "/r/b", "/r/c"]);
+        s.only("/r/c");
+        s.extend(&rows, "/r/a/x", false);
+        assert_eq!(shown(&s, &rows), ["/r/a/x", "/r/b", "/r/c"]);
+        s.extend(&rows, "/r/d", false);
+        assert_eq!(shown(&s, &rows), ["/r/c", "/r/d"]);
+        s.toggle("/r/d");
+        assert_eq!(shown(&s, &rows), ["/r/c"]);
+        // What a folded folder hides isn't acted on.
+        s.only("/r/a/x");
+        s.toggle("/r/b");
+        let folded: Vec<Row> = rows.iter().filter(|r| r.path != "/r/a/x").cloned().collect();
+        assert_eq!(shown(&s, &folded), ["/r/b"]);
+        // No anchor: just that one.
+        s.clear();
+        s.extend(&rows, "/r/b", false);
+        assert_eq!(shown(&s, &rows), ["/r/b"]);
     }
 
     #[test]

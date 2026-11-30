@@ -2,6 +2,7 @@
 //! blocking interface. Paths are POSIX strings; callers run calls off the UI thread.
 
 pub mod local;
+pub mod relocate;
 pub mod rex;
 pub mod save;
 pub mod sftp;
