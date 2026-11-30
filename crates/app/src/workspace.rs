@@ -2,6 +2,7 @@
 //! of the shown session, that window's panes laid out as the server says, and a status line.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -83,6 +84,11 @@ fn connect(endpoint: rex_proto::transport::Endpoint, want_hosts: bool) -> Result
 
 fn list_hosts(control: &Control) -> Vec<HostEntry> {
     control.call("hosts.list", json!({})).map(|v| parse_hosts(&v)).unwrap_or_default()
+}
+
+/// The folder of the program in front, from a terminal's `process` answer.
+fn process_cwd(v: &Value) -> Option<String> {
+    ["foreground", "child"].iter().find_map(|k| v[*k]["cwd"].as_str()).filter(|d| d.starts_with('/')).map(str::to_string)
 }
 
 /// The program status records of every terminal block in every session, for the sidebar.
@@ -346,6 +352,11 @@ pub struct Workspace {
     preview: Entity<PreviewPanel>,
     /// What the file panel shows when following: (machine, source, folder).
     last_follow: Option<(String, Source, Option<String>)>,
+    /// The focused program's folder in a terminal whose shell doesn't report one.
+    process_cwd: HashMap<String, String>,
+    /// Asking for it now, and whether to ask once more after.
+    cwd_asking: bool,
+    cwd_again: bool,
     /// The source the file panel shows now.
     files_source: Option<Source>,
     local_fs: Arc<dyn files::FileSystem>,
@@ -477,6 +488,9 @@ impl Workspace {
             files_seq: 0,
             preview,
             last_follow: None,
+            process_cwd: HashMap::new(),
+            cwd_asking: false,
+            cwd_again: false,
             files_source: None,
             local_fs: Arc::new(files::local::LocalFs),
             sftp: std::collections::HashMap::new(),
@@ -2219,12 +2233,53 @@ impl Workspace {
         let block_host = self.layout.panes.iter().find(|p| p.block_id == block).map(|p| p.host_id.clone()).filter(|h| !h.is_empty());
         let local = self.local_host_id();
         let source = source_for_block(block_host.as_deref(), local.as_deref(), &m.spec, m.host_id.as_deref(), &sid, &block);
-        let dir = self.panes.terminal(&block).and_then(|t| t.read(cx).cwd().map(|p| p.to_string_lossy().into_owned()));
+        let reported = self.panes.terminal(&block).and_then(|t| t.read(cx).cwd().map(|p| p.to_string_lossy().into_owned()));
+        let dir = reported.or_else(|| self.process_cwd.get(&block).cloned());
         Some((m.spec.key.clone(), m.spec.name.clone(), source, dir))
     }
 
     /// Moves a following file panel to the focused terminal's machine and folder.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_cwd(window, cx);
+        self.follow_now(window, cx);
+    }
+
+    /// Asks the server for the focused program's folder when its terminal hasn't reported one
+    /// (OSC 7: zsh on macOS doesn't by itself). At most one question at a time.
+    fn ask_cwd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.docks.is_open(Panel::Files) || self.files.read(cx).pinned() {
+            return;
+        }
+        if self.cwd_asking {
+            self.cwd_again = true;
+            return;
+        }
+        let Some(block) = self.focused_block.clone() else { return };
+        if self.panes.terminal(&block).is_none_or(|t| t.read(cx).cwd().is_some()) {
+            return;
+        }
+        let Some((control, sid)) = self.shown_machine().and_then(|m| Some((m.control.clone()?, m.model.current.clone()?))) else { return };
+        self.cwd_asking = true;
+        cx.spawn_in(window, async move |this, cx| {
+            // A cd is done a moment after its line is typed; output comes in bursts.
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let ids = json!({"session_id": sid, "block_id": block});
+            let got = cx.background_spawn(async move { control.call("com.superlogical.terminal.process", ids).ok() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.cwd_asking = false;
+                if let Some(dir) = got.as_ref().and_then(process_cwd) {
+                    this.process_cwd.insert(block, dir);
+                    this.follow_now(window, cx);
+                }
+                if std::mem::take(&mut this.cwd_again) {
+                    this.ask_cwd(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn follow_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.docks.is_open(Panel::Files) || self.files.read(cx).pinned() {
             return;
         }
@@ -4342,5 +4397,22 @@ impl Render for Workspace {
             .children(self.render_modal(cx));
         // The window's frame (shadow, resize edges) comes from gpui-component's root.
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_cwd;
+    use serde_json::json;
+
+    #[test]
+    fn folder_of_the_program_in_front() {
+        // macOS: login (no folder, another user's) with zsh in front.
+        let v = json!({"child": {"name": "login"}, "foreground": {"name": "zsh", "cwd": "/private/tmp"}});
+        assert_eq!(process_cwd(&v).as_deref(), Some("/private/tmp"));
+        let v = json!({"child": {"cwd": "/a"}, "foreground": {"name": "sudo"}});
+        assert_eq!(process_cwd(&v).as_deref(), Some("/a"));
+        assert_eq!(process_cwd(&json!({"child": null, "foreground": null})), None);
+        assert_eq!(process_cwd(&json!({"foreground": {"cwd": "C:\\x"}})), None);
     }
 }

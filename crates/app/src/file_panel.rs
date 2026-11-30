@@ -362,10 +362,10 @@ impl FilePanel {
 
     /// The folder new things go in: the selected folder, the selected file's folder, or the top.
     fn target_dir(&self) -> Option<String> {
-        let sel = self.selected.as_ref()?;
-        let rows = self.rows();
-        match rows.iter().find(|r| &r.path == sel) {
-            Some(r) if r.dir => Some(r.path.clone()),
+        // Nothing selected: the folder shown.
+        let row = self.selected.as_ref().and_then(|sel| self.rows().into_iter().find(|r| &r.path == sel));
+        match row {
+            Some(r) if r.dir => Some(r.path),
             Some(r) => parent(&r.path),
             None => None,
         }
