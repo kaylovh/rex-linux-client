@@ -1829,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "files"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "getrandom 0.3.4",
  "rex-proto",
@@ -6811,7 +6811,7 @@ dependencies = [
 
 [[package]]
 name = "rex-client"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "rex-proto",
  "serde_json",
@@ -6819,7 +6819,7 @@ dependencies = [
 
 [[package]]
 name = "rex-proto"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -6833,7 +6833,7 @@ dependencies = [
 
 [[package]]
 name = "rexa-desktop"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "async-channel",
  "files",
@@ -6851,7 +6851,7 @@ dependencies = [
 
 [[package]]
 name = "rexterm"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "async-channel",
  "ghostty-vt",

@@ -4,7 +4,7 @@ exclude = ["vendor/gpui-component"]
 members = ["crates/app", "crates/files", "crates/rex-client", "crates/rex-proto", "crates/rexterm", "vendor/gpui-cn"]
 
 [workspace.package]
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"

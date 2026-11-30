@@ -11,9 +11,10 @@ Alpha: everyday use works, expect rough edges.
 - **Sessions on every machine** — the sidebar lists sessions per machine (this computer, ssh
   machines from Settings, and the server's own `rex hosts`); tabs and splits come from the
   server, so they are the same in every Rex client. Alt-1…9 jumps to a session, Ctrl-Shift-K
-  opens the session switcher (type a new name to create one).
+  opens the session switcher (type a new name to create one). Double-click a session to rename it.
 - **Terminals** — libghostty-vt rendering, scrollback search (Ctrl-Shift-F), OSC 52 clipboard,
-  tab titles from the running program, a `Ctrl-b` prefix with tmux-like keys.
+  tab titles from the running program, a `Ctrl-b` prefix with tmux-like keys. An image in the
+  clipboard pastes into a remote terminal (Ctrl-V): it is uploaded and its path typed there.
 - **Reconnects on its own** after a network drop or sleep; a stalled server shows as
   "not responding" before the connection is dropped.
 - **Files** — a file panel that follows the focused terminal's machine and folder, previews
@@ -39,8 +40,9 @@ newer (e.g. Fedora 45) and libxkbcommon-x11; on other distributions build it you
 
 ### macOS
 
-Build it on the Mac (Apple silicon, macOS 13 or newer; Rust and the Xcode command line tools,
-no Zig):
+Download `rexa-desktop-<version>-arm64-macos.zip` from the releases (Apple silicon, macOS 13 or
+newer), unpack it and move **Rexa Desktop** to Applications. Or build it on the Mac (Rust and the
+Xcode command line tools, no Zig):
 
     tools/macos-app
     cp -R "target/macos/Rexa Desktop.app" /Applications/
