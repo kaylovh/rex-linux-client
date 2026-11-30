@@ -344,6 +344,11 @@ version = "0.53.3"
 optional = true
 package = "lb-wry"
 
+[dev-dependencies.gpui-cn]
+path = "."
+features = ["test-support"]
+default-features = false
+
 [dev-dependencies.gpui-kit]
 version = "0.8.1"
 features = ["test-support"]

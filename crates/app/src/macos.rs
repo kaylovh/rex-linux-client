@@ -2,7 +2,7 @@
 //! preferred language and a PATH that finds command-line tools.
 
 use std::cell::{Cell, OnceCell};
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 
 use gpui_kit::*;
@@ -204,6 +204,50 @@ pub fn set_menus(cx: &mut App) {
     ]);
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataCreate(allocator: *const c_void, bytes: *const u8, len: isize) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGDataProviderCreateWithCFData(data: *const c_void) -> *const c_void;
+    fn CGFontCreateWithDataProvider(provider: *const c_void) -> *const c_void;
+}
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    fn CTFontManagerRegisterGraphicsFont(font: *const c_void, error: *mut *const c_void) -> bool;
+}
+
+/// Makes a font file's bytes a font of this process, so it can be a fallback: CoreText looks
+/// fallbacks up by name and doesn't see the fonts GPUI keeps to itself. Whether it worked.
+pub fn register_font(bytes: &[u8]) -> bool {
+    // SAFETY: each object is made by the call before it, checked, and released once.
+    unsafe {
+        let data = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+        if data.is_null() {
+            return false;
+        }
+        let provider = CGDataProviderCreateWithCFData(data);
+        CFRelease(data);
+        if provider.is_null() {
+            return false;
+        }
+        let font = CGFontCreateWithDataProvider(provider);
+        CFRelease(provider);
+        if font.is_null() {
+            return false;
+        }
+        let mut error = std::ptr::null();
+        let ok = CTFontManagerRegisterGraphicsFont(font, &mut error);
+        if !error.is_null() {
+            CFRelease(error);
+        }
+        CFRelease(font);
+        ok
+    }
+}
+
 /// Whether the first language in System Settings is Chinese (an app started from Finder has
 /// no LANG).
 pub fn prefers_chinese() -> bool {
@@ -248,7 +292,7 @@ mod tests {
 
     use objc2::sel;
 
-    use super::{allow_quit, set_busy, should_terminate, tool_path};
+    use super::{allow_quit, register_font, set_busy, should_terminate, tool_path};
 
     #[test]
     fn tool_path_adds_what_is_missing() {
@@ -256,6 +300,14 @@ mod tests {
         assert!(p.starts_with("/usr/bin:/bin:/opt/homebrew/bin:/Users/me/.local/bin:/usr/local/bin:/Users/me/Library/"), "{p}");
         assert_eq!(p.matches("/opt/homebrew/bin").count(), 1);
         assert!(tool_path("", Path::new("/h")).starts_with("/h/.local/bin:"));
+    }
+
+    #[test]
+    fn bundled_fonts_register() {
+        for (family, bytes) in crate::fonts::EMBEDDED {
+            assert!(register_font(bytes), "{family}");
+        }
+        assert!(!register_font(b"not a font"));
     }
 
     #[test]

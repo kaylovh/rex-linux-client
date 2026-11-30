@@ -2590,6 +2590,7 @@ version = "0.9.0"
 dependencies = [
  "damascene-fonts-jetbrains-mono",
  "ghostty-vt",
+ "gpui-cn",
  "gpui-kit",
  "gpui-webview",
  "image",

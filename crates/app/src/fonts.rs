@@ -14,6 +14,12 @@ pub const EMBEDDED: &[(&str, &[u8])] = &[
 
 /// Makes the embedded fonts available by family name (the default fallbacks name them).
 pub fn register(cx: &App) {
+    #[cfg(target_os = "macos")]
+    for (family, bytes) in EMBEDDED {
+        if !crate::macos::register_font(bytes) {
+            eprintln!("rexa-desktop: can't register the bundled font {family}");
+        }
+    }
     let fonts = EMBEDDED.iter().map(|(_, bytes)| Cow::Borrowed(*bytes)).collect();
     if let Err(e) = cx.text_system().add_fonts(fonts) {
         eprintln!("rexa-desktop: can't load the bundled fonts: {e}");
