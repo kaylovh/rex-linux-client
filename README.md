@@ -20,7 +20,8 @@ Alpha: everyday use works, expect rough edges.
 - **Files** — a file panel that follows the focused terminal's machine and folder, previews
   (code, Markdown, images), a safe editor for small files, uploads and downloads over SFTP.
   Select several (Ctrl- or Cmd-click, Shift-click) and right-click to download, copy, move or
-  delete them, also between machines; Settings → Files says which files a click opens.
+  delete them, also between machines; Settings → Files says which files a click opens. A file
+  opens in this computer's default app too (from another machine: a read-only copy of it).
 - **Command palette** (Ctrl-Shift-P) with submenus; every shortcut, including the prefix key,
   can be changed in Settings → Shortcuts.
 - **Looks** — one-piece window with its own title bar, built-in themes (One Dark, Dracula,

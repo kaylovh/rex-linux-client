@@ -276,6 +276,9 @@ fn run_transfer(
             _ => Flow::Abort,
         }
     };
+    if job.direction == XferDirection::Open {
+        return crate::open_external::fetch(src, &job.src_path, &job.dst_dir, &job.dst_name, &mut on).map(|_| 0).map_err(copy_error_text);
+    }
     if job.direction == XferDirection::Move {
         return move_item(src, &job.src_path, dst, &job.dst_dir, &job.dst_name, same_fs, job.overwrite, &mut on).map(|_| 0).map_err(copy_error_text);
     }
@@ -2578,6 +2581,7 @@ impl Workspace {
     fn on_files_event(&mut self, _: &Entity<FilePanel>, ev: &PanelEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             PanelEvent::OpenFile { path } => self.open_preview(path.clone(), window, cx),
+            PanelEvent::OpenExternal { path } => self.open_external(path.clone(), window, cx),
             PanelEvent::NewFile { path } => {
                 let panel = self.files.read(cx);
                 let (Some(machine), Some(fs)) = (panel.machine().map(str::to_string), panel.fs()) else { return };
@@ -2715,6 +2719,69 @@ impl Workspace {
         }
     }
 
+    // ---- other apps -----------------------------------------------------------------
+
+    /// Opens a file with this computer's default app: one of this computer as it is, one from
+    /// elsewhere as a read-only copy, once that arrived.
+    fn open_external(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.files.read(cx);
+        let (Some(machine), Some(fs)) = (panel.machine().map(str::to_string), panel.fs()) else { return };
+        let name = files::relocate::base_name(&path).to_string();
+        if Arc::ptr_eq(&fs, &self.local_fs) {
+            self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+                let p = path.clone();
+                let ok = cx.background_spawn(async move { crate::open_external::check_file(&*fs, &p) }).await;
+                let _ = this.update_in(cx, |this, window, cx| match ok {
+                    Ok(_) => this.launch(path, window, cx),
+                    Err(e) => this.open_failed(&name, &crate::file_panel::fs_error_text(&e), cx),
+                });
+            }));
+            return;
+        }
+        let Some(base) = config::open_dir(|k| std::env::var(k).ok()) else {
+            self.open_failed(&name, t("there is no cache folder.", "没有缓存目录。"), cx);
+            return;
+        };
+        let job = NewTransfer {
+            direction: XferDirection::Open,
+            src_machine: machine,
+            src_path: path,
+            dst_machine: self.machines.iter().find(|m| m.spec.local).map(|m| m.spec.key.clone()).unwrap_or_else(|| "local".into()),
+            dst_dir: crate::open_external::copy_dir(&base).to_string_lossy().into_owned(),
+            dst_name: name,
+            overwrite: false,
+        };
+        let id = self.transfers.add(job);
+        self.transfer_fs.insert(id, (fs, self.local_fs.clone()));
+        self.pump_transfers(window, cx);
+        cx.notify();
+    }
+
+    fn launch(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = files::relocate::base_name(&path).to_string();
+        let child = match crate::open_external::launch(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.open_failed(&name, &e.to_string(), cx);
+                return;
+            }
+        };
+        let (tx, rx) = async_channel::bounded::<Option<String>>(1);
+        crate::open_external::watch(child, move |why| {
+            let _ = tx.try_send(why);
+        });
+        self.tasks.push(cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(why)) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| this.open_failed(&name, &why, cx));
+            }
+        }));
+    }
+
+    fn open_failed(&mut self, name: &str, why: &str, cx: &mut Context<Self>) {
+        self.banner = Some(format!("{} {name}: {why}", t("Can't open", "无法打开")));
+        cx.notify();
+    }
+
     // ---- transfers ------------------------------------------------------------------
 
     fn open_upload(&mut self, paths: Vec<std::path::PathBuf>, dir: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2848,7 +2915,7 @@ impl Workspace {
                     }
                 }
             }
-            XferDirection::Download => {
+            XferDirection::Download | XferDirection::Open => {
                 let key = self.machines.iter().find(|m| m.spec.local).map(|m| m.spec.key.clone()).unwrap_or_else(|| "local".into());
                 (key, Ok(self.local_fs.clone()))
             }
@@ -3004,7 +3071,7 @@ impl Workspace {
                         this.transfers.set_note(id, format!("{n} {}", t("links or special files skipped", "个链接或特殊文件已跳过")));
                     }
                     this.transfers.finished(id, result.map(|_| ()));
-                    this.after_transfer(id, cx);
+                    this.after_transfer(id, window, cx);
                     this.pump_transfers(window, cx);
                     cx.notify();
                 });
@@ -3042,8 +3109,16 @@ impl Workspace {
     }
 
     /// What arrived, or was moved away, shows in the file panel.
-    fn after_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+    fn after_transfer(&mut self, id: TransferId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.transfers.get(id) else { return };
+        if t.job.direction == XferDirection::Open {
+            match t.state.clone() {
+                XferState::Done => self.launch(files::join(&t.job.dst_dir, &t.job.dst_name), window, cx),
+                XferState::Failed(why) => self.open_failed(&t.job.dst_name.clone(), &why, cx),
+                _ => {}
+            }
+            return;
+        }
         let moved = t.job.direction == XferDirection::Move;
         if t.state != XferState::Done && !moved {
             return;
@@ -3085,6 +3160,7 @@ impl Workspace {
                 XferDirection::Download => "↓",
                 XferDirection::Copy => "+",
                 XferDirection::Move => "→",
+                XferDirection::Open => "↗",
             };
             let from = format!("{}:{}", self.machine_name(&t.job.src_machine), t.job.src_path);
             let to = format!("{}:{}", self.machine_name(&t.job.dst_machine), files::join(&t.job.dst_dir, &t.job.dst_name));

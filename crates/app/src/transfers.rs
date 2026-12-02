@@ -13,6 +13,8 @@ pub enum Direction {
     Copy,
     /// The source is removed once it arrived.
     Move,
+    /// Fetched into the cache, then opened with this computer's default app.
+    Open,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -216,6 +216,15 @@ pub fn download_dir(s: &Settings, get: impl Fn(&str) -> Option<String>) -> Optio
 
 /// Where in-place saves keep the old contents: the user's cache folder, rexa-desktop/backups.
 pub fn backup_dir(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    cache_dir(get).map(|d| d.join("backups"))
+}
+
+/// Where other machines' files go to be opened in this computer's apps.
+pub fn open_dir(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    cache_dir(get).map(|d| d.join("open"))
+}
+
+fn cache_dir(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let nonempty = |k: &str| get(k).filter(|v| !v.is_empty());
     let cache = match nonempty("XDG_CACHE_HOME") {
         Some(c) => PathBuf::from(c),
@@ -224,7 +233,7 @@ pub fn backup_dir(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
             if cfg!(target_os = "macos") { home.join("Library/Caches") } else { home.join(".cache") }
         }
     };
-    Some(cache.join("rexa-desktop/backups"))
+    Some(cache.join("rexa-desktop"))
 }
 
 /// The settings, or the defaults with the reason when the file can't be used. A missing file
@@ -452,6 +461,7 @@ mod tests {
         assert_eq!(backup_dir(env(&[("XDG_CACHE_HOME", "/c"), ("HOME", "/h")])), Some(PathBuf::from("/c/rexa-desktop/backups")));
         assert_eq!(backup_dir(env(&[("HOME", "/h")])), Some(PathBuf::from("/h/.cache/rexa-desktop/backups")));
         assert_eq!(backup_dir(env(&[])), None);
+        assert_eq!(open_dir(env(&[("HOME", "/h")])), Some(PathBuf::from("/h/.cache/rexa-desktop/open")));
     }
 
     #[cfg(target_os = "linux")]

@@ -21,9 +21,9 @@ rex-client = { path = "../rex-client" }
 files = { path = "../files" }
 serde.workspace = true
 serde_json.workspace = true
+async-channel.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-async-channel.workspace = true
 objc2 = "0.6"
 
 [dev-dependencies]

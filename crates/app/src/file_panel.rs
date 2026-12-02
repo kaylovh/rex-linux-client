@@ -65,6 +65,8 @@ pub fn lookup<'a>(children: &'a HashMap<String, Vec<FileEntry>>, path: &str) -> 
 /// What the panel asks the workspace for.
 pub enum PanelEvent {
     OpenFile { path: String },
+    /// Open with this computer's default app.
+    OpenExternal { path: String },
     /// Open an empty editor for a file to create on its first save.
     NewFile { path: String },
     /// Refresh with nothing to refresh (the connection failed): find the place again.
@@ -490,6 +492,8 @@ impl FilePanel {
         let mut items: Vec<MenuEntry> = Vec::new();
         if one && !shown[0].dir {
             items.push(item("open", t("Open", "打开"), IconName::FileText, Self::open_selected).into());
+            items.push(item("open-external", t("Open with default app", "用本机默认应用打开"), IconName::ExternalLink, Self::open_external).into());
+            items.push(MenuEntry::Separator);
         }
         if one && shown[0].dir && writable {
             items.push(item("new-file", t("New file in it", "在其中新建文件"), IconName::FilePlus, |this, window, cx| this.start_prompt(Prompt::NewFile, window, cx)).into());
@@ -512,6 +516,14 @@ impl FilePanel {
             && !row.dir
         {
             cx.emit(PanelEvent::OpenFile { path: row.path.clone() });
+        }
+    }
+
+    fn open_external(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let [row] = &self.selected.shown(&self.rows())[..]
+            && !row.dir
+        {
+            cx.emit(PanelEvent::OpenExternal { path: row.path.clone() });
         }
     }
 

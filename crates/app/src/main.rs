@@ -20,6 +20,7 @@ mod locate;
 mod machines;
 #[cfg(target_os = "macos")]
 mod macos;
+mod open_external;
 mod open_rules;
 mod palette;
 mod preview;
@@ -120,6 +121,10 @@ fn main() {
     let (themes, theme_errors) = theme::load_all(dir.as_deref());
     for e in &theme_errors {
         notices.push(format!("{} {e}", t("A theme file can't be used:", "主题文件无法使用:")));
+    }
+    // Copies opened in other apps a while ago.
+    if let Some(d) = config::open_dir(|k| std::env::var(k).ok()) {
+        std::thread::spawn(move || open_external::sweep(&d, std::time::SystemTime::now()));
     }
     let start = machines::start_target(&specs, &state, args.session.as_deref());
     let init = workspace::Init {

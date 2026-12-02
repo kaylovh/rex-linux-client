@@ -68,6 +68,11 @@ fn download_ref() -> String {
     format!("download:{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
+/// How a download ended: 1000 is the end of the file, anything else cut it short.
+fn ended(code: u16) -> Result<(), FsError> {
+    if code == 1000 { Ok(()) } else { Err(FsError::Gone(format!("the download was cut short ({code})"))) }
+}
+
 fn read_only<T>() -> Result<T, FsError> {
     Err(FsError::ReadOnly(READ_ONLY.into()))
 }
@@ -114,7 +119,10 @@ impl FileSystem for RexFs {
         while (out.len() as u64) < max {
             match conn.next().map_err(|e| FsError::Gone(e.to_string()))? {
                 DataItem::Bytes(b) => out.extend_from_slice(&b),
-                DataItem::Closed(_) => break,
+                DataItem::Closed(code) => {
+                    ended(code)?;
+                    break;
+                }
             }
         }
         out.truncate(max.min(out.len() as u64) as usize);
@@ -143,7 +151,7 @@ impl FileSystem for RexFs {
                         break Ok(false);
                     }
                 }
-                Ok(DataItem::Closed(_)) => break Ok(true),
+                Ok(DataItem::Closed(code)) => break ended(code).map(|()| true),
                 Err(e) => break Err(FsError::Gone(e.to_string())),
             }
         };
@@ -187,6 +195,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_dropped_download_is_not_the_end_of_the_file() {
+        assert_eq!(ended(1000), Ok(()));
+        for code in [1001, 1006, 1011] {
+            assert!(matches!(ended(code), Err(FsError::Gone(_))));
+        }
+    }
+
+    #[test]
     fn rex_fs_lists_and_reads() {
         let Some(srv) = TestServer::start() else { return };
         let ctl = Control::connect(srv.endpoint.clone(), "rexa-desktop-test").unwrap();
@@ -213,6 +229,9 @@ mod tests {
         assert_eq!(fs.stat(&format!("{root}/it's.txt")).map(|e| e.kind), Ok(Kind::File));
         assert_eq!(fs.read(&format!("{root}/it's.txt"), 5).unwrap(), b"hello");
         assert_eq!(fs.read(&format!("{root}/it's.txt"), 1 << 20).unwrap(), b"hello through rex");
+        let mut all = Vec::new();
+        assert_eq!(fs.read_stream(&format!("{root}/it's.txt"), 6, &mut |b| { all.extend_from_slice(b); true }), Ok(true));
+        assert_eq!(all, b"through rex");
         assert_eq!(fs.list(&format!("{root}/nope")), Err(FsError::NotFound));
         assert!(fs.home().unwrap().starts_with('/'));
         assert!(fs.writable().is_err());
