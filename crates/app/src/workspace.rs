@@ -464,7 +464,7 @@ impl Workspace {
         let palette = cx.new(|cx| CommandState::new(t("Search commands, sessions, and tabs…", "搜索命令、session 和 tab…"), window, cx));
         let keymap = Keymap::from_settings(&init.settings.shortcuts).0;
         let files = cx.new(|cx| FilePanel::new(window, cx));
-        let preview = cx.new(|_| PreviewPanel::new());
+        let preview = cx.new(PreviewPanel::new);
         cx.subscribe_in(&preview, window, |this, _, ev: &PreviewEvent, window, cx| match ev {
             PreviewEvent::Closed => {
                 this.sync_preview_dock(cx);
@@ -2587,6 +2587,7 @@ impl Workspace {
                 let (Some(machine), Some(fs)) = (panel.machine().map(str::to_string), panel.fs()) else { return };
                 let tag = self.files_source.as_ref().and_then(source_tag);
                 self.preview.update(cx, |p, cx| p.open_new(machine, tag, path.clone(), fs, window, cx));
+                self.docks.set_open(Panel::Preview, true);
                 cx.notify();
             }
             PanelEvent::Upload { dir } => {
@@ -2660,6 +2661,8 @@ impl Workspace {
         let (Some(machine), Some(fs)) = (panel.machine().map(str::to_string), panel.fs()) else { return };
         let tag = self.files_source.as_ref().and_then(source_tag);
         self.preview.update(cx, |p, cx| p.open(machine, tag, path, fs, window, cx));
+        // Shown even when it was hidden by hand with tabs still in it (the tab count needn't grow).
+        self.docks.set_open(Panel::Preview, true);
         self.save_state(window, cx);
         cx.notify();
     }

@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use files::FileSystem;
 use files::save::{Eol, InPlaceReason, SaveError, Saved, Version, create_new, detect_eol, safe_save, save_in_place, with_eol};
-use gpui_cn::{Button, ButtonSize};
+use gpui_cn::{Button, ButtonSize, ContextMenu, MenuEntry, MenuItem, MenuState};
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::{
     App, Focusable as _, PromptButton, PromptLevel, Subscription,
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img, px, rgb,
 };
 
@@ -167,12 +168,40 @@ struct Tab {
     content: Content,
 }
 
+/// A tab's identity: machine, source, path (indexes shift as tabs close).
+type Key = (String, Option<String>, String);
+
 /// What happens once the pending saves are done.
 #[derive(Clone, PartialEq)]
 enum AfterSave {
     Nothing,
-    Close(String, Option<String>, String),
+    /// Close these tabs, each once it is saved.
+    Close(Vec<Key>),
     Quit,
+}
+
+/// Which tabs a close from a tab's menu takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseWhich {
+    This,
+    All,
+    Left,
+    Right,
+    Others,
+}
+
+/// The tabs (by index, of `len`) that closing `which` around tab `i` takes.
+pub fn close_targets(which: CloseWhich, i: usize, len: usize) -> Vec<usize> {
+    if i >= len {
+        return Vec::new();
+    }
+    match which {
+        CloseWhich::This => vec![i],
+        CloseWhich::All => (0..len).collect(),
+        CloseWhich::Left => (0..i).collect(),
+        CloseWhich::Right => (i + 1..len).collect(),
+        CloseWhich::Others => (0..len).filter(|j| *j != i).collect(),
+    }
 }
 
 pub enum PreviewEvent {
@@ -189,13 +218,16 @@ pub struct PreviewPanel {
     tabs: Vec<Tab>,
     active: usize,
     after_save: AfterSave,
+    /// The tab strip's right-click menu, and the tab it was opened on.
+    menu: Entity<MenuState>,
+    menu_tab: Option<usize>,
 }
 
 impl EventEmitter<PreviewEvent> for PreviewPanel {}
 
 impl PreviewPanel {
-    pub fn new() -> Self {
-        PreviewPanel { tabs: Vec::new(), active: 0, after_save: AfterSave::Nothing }
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        PreviewPanel { tabs: Vec::new(), active: 0, after_save: AfterSave::Nothing, menu: cx.new(MenuState::new), menu_tab: None }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -322,18 +354,45 @@ impl PreviewPanel {
         }
     }
 
+    fn key(&self, i: usize) -> Option<Key> {
+        self.tabs.get(i).map(|t| (t.machine.clone(), t.source.clone(), t.path.clone()))
+    }
+
+    fn find_key(&self, k: &Key) -> Option<usize> {
+        self.find(&k.0, &k.1, &k.2)
+    }
+
     /// Closes tab `i`, asking first when it has unsaved changes.
     fn request_close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_dirty(i) {
-            self.close(i, cx);
+        self.close_many(CloseWhich::This, i, window, cx);
+    }
+
+    /// Closes the tabs `which` takes around tab `i`: the saved ones at once, then the
+    /// unsaved ones after one question (save them all, discard them all, or keep them).
+    pub fn close_many(&mut self, which: CloseWhich, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self.key(i);
+        let keys: Vec<Key> = close_targets(which, i, self.tabs.len()).into_iter().filter_map(|j| self.key(j)).collect();
+        let (dirty, clean): (Vec<Key>, Vec<Key>) = keys.into_iter().partition(|k| self.find_key(k).is_some_and(|j| self.is_dirty(j)));
+        for k in &clean {
+            if let Some(j) = self.find_key(k) {
+                self.close(j, cx);
+            }
+        }
+        // Closing around a tab shows that tab.
+        if which != CloseWhich::This
+            && let Some(j) = anchor.as_ref().and_then(|k| self.find_key(k))
+        {
+            self.active = j;
+            cx.notify();
+        }
+        if dirty.is_empty() {
             return;
         }
-        let tab = &self.tabs[i];
-        let key = (tab.machine.clone(), tab.source.clone(), tab.path.clone());
+        let names: Vec<String> = dirty.iter().filter_map(|k| self.find_key(k)).map(|j| self.tabs[j].name.clone()).collect();
         let answer = window.prompt(
             PromptLevel::Warning,
             t_("Save changes before closing?", "关闭前保存修改吗?"),
-            Some(&tab.name),
+            Some(&unsaved_summary(&names)),
             &[
                 PromptButton::Ok(t_("Save", "保存").into()),
                 PromptButton::Other(t_("Discard", "不保存").into()),
@@ -343,19 +402,50 @@ impl PreviewPanel {
         );
         cx.spawn_in(window, async move |this, cx| {
             let choice = answer.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let Some(i) = this.find(&key.0, &key.1, &key.2) else { return };
-                match choice {
-                    Ok(0) => {
-                        this.after_save = AfterSave::Close(key.0, key.1, key.2);
-                        this.save(i, false, window, cx);
+            let _ = this.update_in(cx, |this, window, cx| match choice {
+                Ok(0) => {
+                    this.after_save = AfterSave::Close(dirty.clone());
+                    for k in &dirty {
+                        if let Some(j) = this.find_key(k) {
+                            this.save(j, false, window, cx);
+                        }
                     }
-                    Ok(1) => this.close(i, cx),
-                    _ => {}
                 }
+                Ok(1) => {
+                    for k in &dirty {
+                        if let Some(j) = this.find_key(k) {
+                            this.close(j, cx);
+                        }
+                    }
+                }
+                _ => {}
             });
         })
         .detach();
+    }
+
+    /// The tab strip's menu, for the tab right-clicked (or the shown one).
+    fn menu_items(&mut self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+        let i = self.menu_tab.take().unwrap_or(self.active);
+        let n = self.tabs.len();
+        if i >= n {
+            return Vec::new();
+        }
+        let this = cx.weak_entity();
+        let item = |key: &'static str, label: &'static str, which: CloseWhich| {
+            let this = this.clone();
+            MenuItem::new(key, label).on_select(move |window, cx| {
+                let _ = this.update(cx, |this, cx| this.close_many(which, i, window, cx));
+            })
+        };
+        vec![
+            item("close", t("Close", "关闭"), CloseWhich::This).icon(IconName::X).into(),
+            item("close-others", t("Close others", "关闭其他"), CloseWhich::Others).disabled(n < 2).into(),
+            item("close-left", t("Close to the left", "关闭左侧"), CloseWhich::Left).disabled(i == 0).into(),
+            item("close-right", t("Close to the right", "关闭右侧"), CloseWhich::Right).disabled(i + 1 >= n).into(),
+            MenuEntry::Separator,
+            item("close-all", t("Close all", "全部关闭"), CloseWhich::All).into(),
+        ]
     }
 
     /// Whether the editor of the shown tab has the keyboard.
@@ -445,13 +535,16 @@ impl PreviewPanel {
                 }
                 cx.emit(PreviewEvent::Saved);
                 match self.after_save.clone() {
-                    AfterSave::Close(m, s, p) if m == machine && &s == source && p == path => {
-                        self.after_save = AfterSave::Nothing;
-                        // Typed into while it saved: ask again rather than lose that.
-                        if let Some(i) = self.find(&m, &s, &p)
-                            && !self.is_dirty(i)
-                        {
-                            self.close(i, cx);
+                    AfterSave::Close(mut keys) => {
+                        if let Some(pos) = keys.iter().position(|k| k.0 == machine && &k.1 == source && k.2 == path) {
+                            let k = keys.remove(pos);
+                            self.after_save = if keys.is_empty() { AfterSave::Nothing } else { AfterSave::Close(keys) };
+                            // Typed into while it saved: ask again rather than lose that.
+                            if let Some(i) = self.find_key(&k)
+                                && !self.is_dirty(i)
+                            {
+                                self.close(i, cx);
+                            }
                         }
                     }
                     AfterSave::Quit if self.dirty_names().is_empty() => {
@@ -617,6 +710,10 @@ impl PreviewPanel {
     fn close(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.tabs.len() {
             self.tabs.remove(i);
+            // The shown tab stays shown when one before it goes.
+            if i < self.active {
+                self.active -= 1;
+            }
         }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
@@ -700,6 +797,7 @@ impl Render for PreviewPanel {
                         this.active = i;
                         cx.notify();
                     }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, _| this.menu_tab = Some(i)))
                     .child(
                         div()
                             .id(SharedString::from(format!("pv-close-{i}")))
@@ -800,12 +898,13 @@ impl Render for PreviewPanel {
             }
         };
         let path = self.tabs.get(self.active).map(|t| t.path.clone()).unwrap_or_default();
+        let menu_this = cx.weak_entity();
         div()
             .size_full()
             .flex()
             .flex_col()
             .text_color(rgb(crate::theme::ui().text))
-            .child(strip)
+            .child(ContextMenu::new("pv-tab-menu", &self.menu).flex_none().items(move |_, cx| menu_this.update(cx, |this, cx| this.menu_items(cx)).unwrap_or_default()).child(strip))
             .child(div().px_2().py_0p5().text_xs().text_color(rgb(crate::theme::ui().muted)).overflow_hidden().whitespace_nowrap().child(path))
             .child(div().flex_1().min_h_0().child(body))
     }
@@ -814,6 +913,18 @@ impl Render for PreviewPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_targets_by_kind() {
+        assert_eq!(close_targets(CloseWhich::This, 1, 4), vec![1]);
+        assert_eq!(close_targets(CloseWhich::All, 1, 4), vec![0, 1, 2, 3]);
+        assert_eq!(close_targets(CloseWhich::Left, 2, 4), vec![0, 1]);
+        assert_eq!(close_targets(CloseWhich::Right, 1, 4), vec![2, 3]);
+        assert_eq!(close_targets(CloseWhich::Others, 1, 3), vec![0, 2]);
+        assert!(close_targets(CloseWhich::Left, 0, 3).is_empty());
+        assert!(close_targets(CloseWhich::Right, 2, 3).is_empty());
+        assert!(close_targets(CloseWhich::This, 3, 3).is_empty());
+    }
 
     #[test]
     fn big_markdown_opens_as_source() {
